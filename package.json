@@ -1,0 +1,16 @@
+{
+  "name": "vibe-racer",
+  "version": "1.0.0",
+  "description": "Arcade kart racer with AI-model mascots, built with three.js",
+  "scripts": {
+    "start": "python3 -m http.server 8765 --bind 127.0.0.1",
+    "build": "python3 tools/build_single.py && python3 tools/build_appimage.py"
+  },
+  "author": "RichUmbrella",
+  "license": "MIT",
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "private": true,
+  "repository": "github:RichUmbrella/vibe-racer"
+}

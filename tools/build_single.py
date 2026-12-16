@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Bundle Vibe Racer into one self-contained HTML file (no build tools or extra dependencies).
+
+Walks the ES-module graph from src/main.js (three.js and its addons included), embeds every module's
+source, and at load time turns each into a blob: URL wired up through an import map. style.css is inlined.
+
+    python3 tools/build_single.py            -> dist/VibeRacer.html  (double-click to play)
+"""
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ENTRY = ROOT / 'src' / 'main.js'
+OUT = ROOT / 'dist' / 'VibeRacer.html'
+BARE = {  # the import map index.html uses
+    'three': ROOT / 'node_modules/three/build/three.module.js',
+    'three/addons/': ROOT / 'node_modules/three/examples/jsm/',
+}
+
+# import/export statements only (line-anchored, so JSDoc examples in comments are left alone)
+STMT = re.compile(r'''^(\s*(?:import|export)\b[^;'"]*?\bfrom\s*)(['"])([^'"]+)\2''', re.M)
+SIDE = re.compile(r'''^(\s*import\s*)(['"])([^'"]+)\2''', re.M)
+
+
+def resolve(spec, importer):
+    if spec in BARE:
+        return BARE[spec]
+    if spec.startswith('three/addons/'):
+        return BARE['three/addons/'] / spec[len('three/addons/'):]
+    if spec.startswith(('./', '../')):
+        return (importer.parent / spec).resolve()
+    sys.exit(f'unsupported import "{spec}" in {importer}')
+
+
+def key(path):
+    return 'vr/' + path.relative_to(ROOT).as_posix()
+
+
+def build():
+    sources, queue = {}, [ENTRY.resolve()]
+    while queue:
+        path = queue.pop()
+        k = key(path)
+        if k in sources:
+            continue
+        if not path.is_file():
+            sys.exit(f'missing module {path}')
+        text = path.read_text(encoding='utf-8')
+
+        def swap(m, path=path):
+            dep = resolve(m.group(3), path)
+            queue.append(dep)
+            return f'{m.group(1)}{m.group(2)}{key(dep)}{m.group(2)}'
+
+        sources[k] = SIDE.sub(swap, STMT.sub(swap, text))
+
+    html = (ROOT / 'index.html').read_text(encoding='utf-8')
+    css = (ROOT / 'style.css').read_text(encoding='utf-8')
+    html = html.replace('<link rel="stylesheet" href="style.css">', f'<style>\n{css}\n</style>')
+    html = re.sub(r'<script type="importmap">.*?</script>\s*', '', html, flags=re.S)
+    payload = json.dumps(sources).replace('</', '<\\/')  # never close the <script> early
+    loader = f'''<script>
+// Modules are embedded as text; each becomes a blob: URL and an import map points the rewritten specifiers at them.
+(() => {{
+  const src = {payload};
+  const imports = {{}};
+  for (const [k, code] of Object.entries(src)) imports[k] = URL.createObjectURL(new Blob([code], {{ type: 'text/javascript' }}));
+  const map = document.createElement('script');
+  map.type = 'importmap';
+  map.textContent = JSON.stringify({{ imports }});
+  document.currentScript.after(map);
+  const main = document.createElement('script');
+  main.type = 'module';
+  main.textContent = 'import "{key(ENTRY.resolve())}";';
+  map.after(main);
+}})();
+</script>'''
+    entry_tag = '<script type="module" src="src/main.js"></script>'
+    if entry_tag not in html:
+        sys.exit('index.html no longer has the expected entry <script>; update build_single.py')
+    html = html.replace(entry_tag, loader)
+    OUT.parent.mkdir(exist_ok=True)
+    OUT.write_text(html, encoding='utf-8')
+    print(f'{OUT.relative_to(ROOT)}: {len(sources)} modules, {OUT.stat().st_size / 1e6:.2f} MB')
+
+
+if __name__ == '__main__':
+    build()

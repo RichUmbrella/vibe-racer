@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.playwright-mcp/
+__pycache__/
+# development notes, not part of the game
+HANDOFF.md
+CONTRACT.md
+*.before-move
+.claude/
