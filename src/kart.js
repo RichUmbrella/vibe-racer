@@ -507,7 +507,8 @@ export class Kart {
     if (this.stallTime > 0) sy = Math.abs(Math.sin(t * 31)) * 0.04;
     if (this.frozen && this.input.throttle > 0.3) sy = Math.sin(t * 70) * 0.012;
     m.shell.position.x = sx; m.shell.position.z = sz; m.shell.position.y += sy;
-    this.mesh.visible = !(this.invulnTime > 0) || Math.floor(this.invulnTime * 12) % 2 === 0; // respawn blink
+    // respawn blink; Autocomplete's invulnerability (items.js) only stops spins, so the kart stays visible then
+    this.mesh.visible = !(this.invulnTime > 0) || this.autoTime > 0 || Math.floor(this.invulnTime * 12) % 2 === 0;
 
     // spin-out: one full eased turn plus wobble
     if (this.spinTime > 0) {
