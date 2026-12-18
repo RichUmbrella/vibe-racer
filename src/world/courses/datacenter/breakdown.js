@@ -5,6 +5,8 @@
 // hazard-lane slot >= 45 units from the next and on one side of the road (or crossing it small), so a lane stays clear.
 // Draw calls: steam + sparks points, 10 sub-agent species, doors, fallen units, cables, debris = 16.
 import * as THREE from 'three';
+import { assetGeometry } from '../../../assets.js';
+const hall = (name) => assetGeometry('hall', name);
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { bus } from '../../../bus.js';
 import { createSubagents, GROUPS, G_STRIDE, random, rnd, refillRandom } from './subagents.js';
@@ -131,12 +133,6 @@ function cableGeometry() {
   }));
 }
 // a rack unit: dark body over x -0.5..0.5, y 0..1, z 0..1 (origin at the back bottom edge), with two LED strips in front
-function rackUnitGeometry() {
-  const body = colorize(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0.5), 0.07, 0.08, 0.1);
-  const strip = (y, c) => colorize(new THREE.BoxGeometry(0.8, 0.05, 0.02).translate(0, y, 1.01), ...c);
-  return mergeGeometries([body, strip(0.72, [0.3, 2.4, 1.1]), strip(0.42, [2.4, 0.5, 0.25])]);
-}
-
 export function createBreakdown(scene, renderer, ctx) {
   const { geo } = ctx;
   const vents = ctx.vents ?? [], lanes = ctx.hazardLanes ?? [], ceilingY = ctx.ceilingY ?? Infinity;
@@ -234,12 +230,12 @@ export function createBreakdown(scene, renderer, ctx) {
 
   // ---- meshes: doors, fallen rack units, cables, debris
   const tmpM = new THREE.Matrix4();
-  const metal = new THREE.MeshStandardMaterial({ color: 0x3a404a, metalness: 0.6, roughness: 0.38 });
+  const metal = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.6, roughness: 0.38 });
   const damaged = racks.filter((r) => r.damaged && r.h >= 2);
   const doorRacks = [];
   for (let k = 0; k < Math.min(DOOR_MAX, damaged.length); k++) doorRacks.push(damaged[Math.floor((k * damaged.length) / Math.min(DOOR_MAX, damaged.length))]);
   const doorOpen = doorRacks.map(() => [rnd(1.1, 1.9), rnd(0.05, 0.6), rnd(0, 6.28)]); // max angle, s1 threshold, wobble phase
-  const doors = add(new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1).translate(0.5, 0.5, 0.5), metal, Math.max(1, doorRacks.length)));
+  const doors = add(new THREE.InstancedMesh(hall('Door'), metal, Math.max(1, doorRacks.length)));
   doors.count = doorRacks.length; doors.castShadow = true; doors.visible = false;
 
   const topRacks = racks.filter((r) => r.h >= 3 && r.y0 + r.h + 2.4 < ceilingY - 0.3).sort((a, b) => b.h - a.h);
@@ -251,11 +247,11 @@ export function createBreakdown(scene, renderer, ctx) {
     tops.push({ r, tilt: rnd(0.3, 0.7), roll: rnd(-0.18, 0.18), y: 0, vy: 0, t: 0, delay: 0, state: 0, th, drop: clamp(ceilingY - r.y0 - r.h - th - 0.2, 0, 9) });
   }
   const unitMat = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.4, roughness: 0.5 });
-  const topMesh = add(new THREE.InstancedMesh(rackUnitGeometry(), unitMat, Math.max(1, tops.length)));
+  const topMesh = add(new THREE.InstancedMesh(hall('Drive'), unitMat, Math.max(1, tops.length)));
   topMesh.count = tops.length; topMesh.castShadow = true; topMesh.visible = false; topMesh.frustumCulled = false;
 
   const cableMesh = add(new THREE.InstancedMesh(cableGeometry(), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55 }), CABLES));
-  const debrisMesh = add(new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), new THREE.MeshStandardMaterial({ metalness: 0.5, roughness: 0.45 }), DEBRIS * 3));
+  const debrisMesh = add(new THREE.InstancedMesh(hall('Scrap'), new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.5, roughness: 0.45 }), DEBRIS * 3));
   for (const m of [cableMesh, debrisMesh]) { m.castShadow = true; m.frustumCulled = false; m.visible = false; }
   const debrisCol = [0x2b3038, 0x59606b, 0xd9a21b];
   for (let k = 0; k < DEBRIS * 3; k++) debrisMesh.setColorAt(k, _c.setHex(debrisCol[k % 3]));

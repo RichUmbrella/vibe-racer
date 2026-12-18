@@ -4,9 +4,10 @@
 import * as THREE from 'three';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
-const EXPECTED = { samples: 'dfd96252ce06684c', race: '15c04c891d4e5cc5' };
-let seed = 7; Math.random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const EXPECTED = { samples: 'dfd96252ce06684c', race: '185bf6bdf662b97a' };
 const S = new URL('../../src/', import.meta.url).href;
+await import(S + 'assets.js'); // model loading draws uuids from Math.random: finish it before seeding so art edits don't shift the race
+let seed = 7; Math.random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const { bus } = await import(S + 'bus.js');
 const { CHARACTERS } = await import(S + 'data.js');
 const { Kart, resolveKartCollisions } = await import(S + 'kart.js');

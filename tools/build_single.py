@@ -6,6 +6,7 @@ source, and at load time turns each into a blob: URL wired up through an import 
 
     python3 tools/build_single.py            -> dist/VibeRacer.html  (double-click to play)
 """
+import base64
 import json
 import pathlib
 import re
@@ -55,14 +56,25 @@ def build():
             return f'{m.group(1)}{m.group(2)}{key(dep)}{m.group(2)}'
 
         sources[k] = SIDE.sub(swap, STMT.sub(swap, text))
+        if path.name == 'DRACOLoader.js':  # it resolves its decoder files against import.meta.url, which a blob: URL can't be; assets.js serves them from memory
+            sources[k] = sources[k].replace('import.meta.url', "'https://embedded.invalid/jsm/loaders/'")
 
     html = (ROOT / 'index.html').read_text(encoding='utf-8')
     css = (ROOT / 'style.css').read_text(encoding='utf-8')
     html = html.replace('<link rel="stylesheet" href="style.css">', f'<style>\n{css}\n</style>')
     html = re.sub(r'<script type="importmap">.*?</script>\s*', '', html, flags=re.S)
     payload = json.dumps(sources).replace('</', '<\\/')  # never close the <script> early
+    b64 = lambda p: base64.b64encode(p.read_bytes()).decode('ascii')
+    web = sorted((ROOT / 'models' / 'web').glob('*.glb'))  # Draco exports from the Blender studio
+    if not web:
+        sys.exit('models/web/*.glb missing: export the models from the Blender studio first')
+    models = json.dumps({p.stem: b64(p) for p in web})
+    dlib = BARE['three/addons/'] / 'libs' / 'draco'
+    draco = json.dumps({'wrapper': (dlib / 'draco_wasm_wrapper.js').read_text(encoding='utf-8'), 'wasm': b64(dlib / 'draco_decoder.wasm')}).replace('</', '<\\/')
     loader = f'''<script>
 // Modules are embedded as text; each becomes a blob: URL and an import map points the rewritten specifiers at them.
+globalThis.__vrModels = {models};
+globalThis.__vrDraco = {draco};
 (() => {{
   const src = {payload};
   const imports = {{}};

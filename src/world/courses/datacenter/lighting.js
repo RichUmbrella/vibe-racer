@@ -4,6 +4,8 @@
 // sky (createSky) shown once the roof starts opening. Status LED colours are shared uniforms (`uniforms`) for any
 // shader that wants them. Everything eases with stage.blend (0 -> 2): 0 tidy, 1 failing (amber), 2 emergency (red, open sky).
 import * as THREE from 'three';
+import { assetGeometry } from '../../../assets.js';
+const hall = (name) => assetGeometry('hall', name);
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createSky, srgb } from '../../sky.js';
 import { SUNNY_COVE } from '../../themes.js';
@@ -77,7 +79,7 @@ export function createIndoorLighting(scene, renderer, opts) {
     pm.push(m4.clone().makeTranslation(x, ceilingY - 4, z));
     pr.push(Math.abs(Math.sin(x * 12.9898 + z * 78.233) * 43758.5453) % 1);
   }
-  const panelGeo = new THREE.BoxGeometry(14, 0.5, 3.2);
+  const panelGeo = hall('Lamp');
   panelGeo.setAttribute('aRand', new THREE.InstancedBufferAttribute(new Float32Array(pr), 1));
   const panels = new THREE.InstancedMesh(panelGeo, fogShader({
     uniforms,
@@ -85,7 +87,7 @@ export function createIndoorLighting(scene, renderer, opts) {
       attribute float aRand; varying float vRand; varying float vSide;
       ${VERT_HEAD}
       void main() {
-        vRand = aRand; vSide = step(0.5, -normal.y);
+        vRand = aRand; vSide = step(0.5, -normal.y) * step(.19, -position.y); // only the diffuser glows
         vec4 mvPosition = modelViewMatrix * instPos(position);
         gl_Position = projectionMatrix * mvPosition;
         #include <fog_vertex>
@@ -110,12 +112,12 @@ export function createIndoorLighting(scene, renderer, opts) {
   scene.add(panels);
 
   // Warning beacons: dark base + dome (glow from aGlow) and rotating additive beam fans.
-  const baseG = new THREE.CylinderGeometry(0.75, 0.85, 0.5, 12).translate(0, 0.25, 0);
-  const domeG = new THREE.SphereGeometry(0.62, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2).translate(0, 0.5, 0);
-  baseG.setAttribute('aGlow', new THREE.Float32BufferAttribute(new Float32Array(baseG.attributes.position.count), 1));
-  domeG.setAttribute('aGlow', new THREE.Float32BufferAttribute(new Float32Array(domeG.attributes.position.count).fill(1), 1));
+  const beacon = hall('Beacon'); // the dome (above y 0.5) glows
+  const glow = new Float32Array(beacon.attributes.position.count);
+  for (let i = 0; i < glow.length; i++) glow[i] = beacon.attributes.position.getY(i) > .501 ? 1 : 0;
+  beacon.setAttribute('aGlow', new THREE.BufferAttribute(glow, 1));
   const beaconColor = { value: new THREE.Color() }, beaconOn = { value: 0 };
-  const beaconMesh = new THREE.InstancedMesh(mergeGeometries([baseG, domeG]), fogShader({
+  const beaconMesh = new THREE.InstancedMesh(beacon, fogShader({
     uniforms: { ...uniforms, uColor: beaconColor, uOn: beaconOn },
     vertexShader: /* glsl */`
       attribute float aGlow; varying float vGlow;

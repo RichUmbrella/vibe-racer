@@ -1,6 +1,7 @@
 // Reusable road builders for every course: ribbon meshes along the centerline samples, the full road set
 // (buildRoad) and makeTrack, which turns a buildCenterline() result into the CONTRACT track object.
 import * as THREE from 'three';
+import { assetGeometry } from '../assets.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { ROAD_WIDTH, WALL_LIMIT } from './centerline.js';
 import { SUNNY_COVE } from './themes.js';
@@ -65,8 +66,8 @@ export function buildRoad(scene, renderer, geo, bridge, theme = SUNNY_COVE) {
     new THREE.MeshStandardMaterial({ color: 0xf1e6cf, roughness: 0.8 })), { cast: true });
   const pillarSpots = [];
   for (let i = b0 + Math.round(14 / ds); i <= b1 - Math.round(10 / ds); i += Math.round(16 / ds)) pillarSpots.push(S[i]);
-  const pillarGeo = new THREE.CylinderGeometry(1.1, 1.5, 1, 10); pillarGeo.translate(0, 0.5, 0);
-  const pillars = new THREE.InstancedMesh(pillarGeo, new THREE.MeshStandardMaterial({ color: 0xe6dcc6, roughness: 0.8 }), pillarSpots.length * 2);
+  const pillarGeo = assetGeometry('lagoon', 'Pier'); // modelled in Blender
+  const pillars = new THREE.InstancedMesh(pillarGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55 }), pillarSpots.length * 2);
   const capGeo = new THREE.BoxGeometry(30, 1.2, 2.4);
   const caps = new THREE.InstancedMesh(capGeo, new THREE.MeshStandardMaterial({ color: 0xd2c3a6, roughness: 0.8 }), pillarSpots.length);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
@@ -138,20 +139,7 @@ export function buildRoad(scene, renderer, geo, bridge, theme = SUNNY_COVE) {
   // gantry arch over the line: truss pillars, beam, title board, start lights
   const gantry = new THREE.Group();
   gantry.position.copy(s0.pos); gantry.rotation.y = h0;
-  const GX = WO + 1.4;
-  const trussParts = [];
-  for (const sx of [-1, 1]) {
-    for (const [dx, dz] of [[-0.6, -0.6], [0.6, -0.6], [-0.6, 0.6], [0.6, 0.6]]) trussParts.push(new THREE.BoxGeometry(0.22, 13, 0.22).translate(sx * GX + dx, 6.5, dz));
-    for (let y = 1; y < 13; y += 1.6) {
-      trussParts.push(new THREE.BoxGeometry(0.12, 1.75, 0.12).rotateZ(0.75).translate(sx * GX, y + 0.8, 0.6));
-      trussParts.push(new THREE.BoxGeometry(0.12, 1.75, 0.12).rotateZ(-0.75).translate(sx * GX, y + 0.8, -0.6));
-    }
-    trussParts.push(new THREE.BoxGeometry(2.4, 0.6, 2.4).translate(sx * GX, 0.0, 0));
-  }
-  trussParts.push(new THREE.BoxGeometry(GX * 2 + 1.6, 0.3, 0.3).translate(0, 11.2, 0.6), new THREE.BoxGeometry(GX * 2 + 1.6, 0.3, 0.3).translate(0, 11.2, -0.6));
-  trussParts.push(new THREE.BoxGeometry(GX * 2 + 1.6, 0.3, 0.3).translate(0, 12.8, 0.6), new THREE.BoxGeometry(GX * 2 + 1.6, 0.3, 0.3).translate(0, 12.8, -0.6));
-  for (let x = -GX; x < GX; x += 1.6) trussParts.push(new THREE.BoxGeometry(0.1, 2.0, 0.1).rotateZ(0.7).translate(x + 0.8, 12, 0.6), new THREE.BoxGeometry(0.1, 2.0, 0.1).rotateZ(-0.7).translate(x + 0.8, 12, -0.6));
-  const truss = new THREE.Mesh(mergeGeometries(trussParts), new THREE.MeshStandardMaterial({ color: 0xff4a3a, metalness: 0.1, roughness: 0.4 }));
+  const truss = new THREE.Mesh(assetGeometry('lagoon', 'Gate'), new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.12, roughness: 0.35 })); // modelled in Blender
   truss.castShadow = true;
   const banner = new THREE.MeshStandardMaterial({ map: bannerTexture(renderer, 'VIBE RACER', theme.name), emissive: 0xffffff, emissiveIntensity: 0.25, roughness: 0.5 });
   banner.emissiveMap = banner.map;
@@ -159,9 +147,7 @@ export function buildRoad(scene, renderer, geo, bridge, theme = SUNNY_COVE) {
   board.position.y = 15.4; board.castShadow = true;
   const lights = new THREE.Mesh(mergeGeometries([-4, -2, 0, 2, 4].map((x) => new THREE.SphereGeometry(0.45, 12, 8).translate(x, 10.3, 0.75))),
     new THREE.MeshStandardMaterial({ color: 0x220000, emissive: 0xff2a1a, emissiveIntensity: 2.5, roughness: 0.3 }));
-  const lightBox = new THREE.Mesh(new THREE.BoxGeometry(11, 1.4, 1.2), new THREE.MeshStandardMaterial({ color: 0x111116, roughness: 0.5 }));
-  lightBox.position.set(0, 10.3, 0.1);
-  gantry.add(truss, board, lightBox, lights);
+  gantry.add(truss, board, lights);
   scene.add(gantry);
   meshes.gantry = gantry;
 

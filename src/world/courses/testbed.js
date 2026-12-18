@@ -2,6 +2,8 @@
 // lower level and course hazards of every type that switch on from stage index 1 (lap 2). Also stands in for
 // 'datacenter' until that course exists.
 import * as THREE from 'three';
+import { assetGeometry } from '../../assets.js';
+const hall = (name) => assetGeometry('hall', name);
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { buildCenterline } from '../centerline.js';
 import { ribbon, mirror, makeTrack } from '../road.js';
@@ -106,7 +108,7 @@ export function createCourse(scene) {
     const h = s.pos.y - DECK - GROUND;
     if (h > 0.5) pillarM.push(m4.clone().compose(p.clone().setY(GROUND + h / 2), q.setFromAxisAngle(up, Math.atan2(s.tangent.x, s.tangent.z)), sc.set(1.6, h, 1.6)));
   }
-  const pillars = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat(0x9a9ea4), Math.max(1, pillarM.length));
+  const pillars = new THREE.InstancedMesh(hall('Pylon').translate(0, -0.5, 0), mat(0xffffff, { vertexColors: true }), Math.max(1, pillarM.length));
   pillars.count = pillarM.length;
   pillarM.forEach((m, i) => pillars.setMatrixAt(i, m));
   add(pillars, true);
@@ -125,7 +127,7 @@ export function createCourse(scene) {
   add(pads);
 
   // hazards: live array for hazards.js / AI, each with a simple marker mesh shown while active
-  const hzMat = { spin: mat(0xffc531, { emissive: 0x553300 }), push: mat(0xffffff, { emissive: 0x334455 }), block: mat(0x3a3d42) };
+  const hzMat = { spin: mat(0xffffff, { vertexColors: true }), push: mat(0xffffff, { emissive: 0x334455 }), block: mat(0xffffff, { vertexColors: true }) };
   const hazards = HAZARDS.map(([u, lat, type, radius, x = {}]) => {
     const s = S[Math.round(u * N) % N];
     const hz = { position: s.pos.clone().addScaledVector(s.right, lat), radius, height: 3, active: false, type };
@@ -134,8 +136,8 @@ export function createCourse(scene) {
       hz.dir = s.right.clone().multiplyScalar(x.side); hz.strength = x.strength;
       g = new THREE.ConeGeometry(radius * 0.6, 2.2, 12).rotateZ(Math.PI / 2 * x.side).translate(0, 1, 0);
       g.rotateY(Math.atan2(s.tangent.x, s.tangent.z));
-    } else if (type === 'spin') g = new THREE.CylinderGeometry(radius, radius, 0.12, 24).translate(0, 0.06, 0);
-    else g = new THREE.BoxGeometry(radius * 1.6, 1.4, radius * 1.6).translate(0, 0.7, 0);
+    } else if (type === 'spin') g = hall('Spinner').scale(radius, 1, radius);
+    else g = hall('Drive').translate(0, 0, -0.5).scale(radius * 1.6, 1.4, radius * 1.6);
     hz.mesh = add(new THREE.Mesh(g, hzMat[type]), true);
     hz.mesh.position.copy(hz.position);
     hz.mesh.visible = false;

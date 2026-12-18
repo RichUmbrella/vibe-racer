@@ -5,6 +5,8 @@
 // Returns the racks / vents / beacons / roof shafts lists the breakdown and lighting need. Works with renderer = null
 // (Node tests: textures skip anisotropy).
 import * as THREE from 'three';
+import { assetGeometry } from '../../../assets.js';
+const hall = (name) => assetGeometry('hall', name);
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { ribbon, mirror } from '../../road.js';
 import { CEILING_Y, TOWER, TOWER_HEIGHT, TOWER_HALF, ZONES, DROP_U } from './layout.js';
@@ -282,10 +284,11 @@ export function createStructure(scene, renderer, geo) {
     }
   }
   const boxGeo = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
-  inst(boxGeo, std(0xffffff, { roughness: 0.45, metalness: 0.45 }), bodyM, { colors: bodyC });
+  const enamel = std(0xffffff, { vertexColors: true, roughness: 0.38, metalness: 0.19 }); // Blender kit pieces carry their own colours
+  inst(hall('Cabinet'), enamel, bodyM, { colors: bodyC });
   const faceGeo = mergeGeometries([
-    new THREE.PlaneGeometry(1, 1).translate(0, 0.5, 0.505),
-    new THREE.PlaneGeometry(1, 1).translate(0, 0.5, 0.505).rotateY(Math.PI),
+    new THREE.PlaneGeometry(.845, .89).translate(0, 0.5, 0.498), // inside the cabinet's corner posts
+    new THREE.PlaneGeometry(.845, .89).translate(0, 0.5, 0.498).rotateY(Math.PI),
   ]);
   const faceMat = rackFaceMaterial();
   const faces = inst(faceGeo, faceMat, faceM, { cast: false, receive: false, colors: faceC });
@@ -367,7 +370,7 @@ export function createStructure(scene, renderer, geo) {
     }
     if (any) capM.push(mat4(SX[i], top - 1.1, SZ[i], yaw, 40, 1.1, 2));
   }
-  inst(boxGeo, std(0xc9d1de, { roughness: 0.6 }), pillarM);
+  inst(hall('Pylon'), enamel, pillarM);
   inst(boxGeo, std(0x58657c, { roughness: 0.6 }), capM);
 
   // ---- vents (ctx.vents): floor grates beside the road every ~55 units, plus a few background rack tops
@@ -385,7 +388,7 @@ export function createStructure(scene, renderer, geo) {
     ventM.push(mat4(x, SY[i] + (raised(i) ? -0.04 : 0.0), z, Math.atan2(s.tangent.x, s.tangent.z), 2.6, 0.12, 3.4));
   }
   for (const p of bgTops.slice(0, 12)) vents.push({ position: p, dir: new THREE.Vector3(0, 1, 0) });
-  inst(boxGeo, std(0xffffff, { map: grateTexture(renderer), roughness: 0.5, metalness: 0.5 }), ventM, { cast: false });
+  inst(hall('Louver'), enamel, ventM, { cast: false });
 
   // ---- warning beacons on the barrier tops (lighting spins them from lap 2)
   const beacons = [];
@@ -401,11 +404,7 @@ export function createStructure(scene, renderer, geo) {
   const trayM = [];
   for (const z of [-60, 20, 200, 270, 330]) trayM.push(mat4(CX, TRAY_Y, z, Math.PI / 2, 2.6, 0.5, W - 4));
   for (const x of [-210, -60, 100, 200]) trayM.push(mat4(x, TRAY_Y + 0.6, CZ, 0, 2.6, 0.5, D - 4));
-  const trayGeo = mergeGeometries([
-    new THREE.BoxGeometry(1, 0.2, 1).translate(0, 0.1, 0),
-    new THREE.BoxGeometry(0.08, 1, 1).translate(-0.46, 0.5, 0), new THREE.BoxGeometry(0.08, 1, 1).translate(0.46, 0.5, 0),
-  ]);
-  inst(trayGeo, std(0xff8a1a, { roughness: 0.45, metalness: 0.3 }), trayM, { cast: false });
+  inst(hall('Tray'), enamel, trayM, { cast: false });
   const pipeM = [], pipeC = [];
   const PIPE_COL = [new THREE.Color(0x19c6d8), new THREE.Color(0x2a6bff)];
   const hPipe = (x0, z0, x1, z1, y, r, c) => {
@@ -424,7 +423,7 @@ export function createStructure(scene, renderer, geo) {
   for (let t = 30; t < W; t += 60) for (const z of [HALL.min.z + IN, HALL.max.z - IN]) {
     pipeM.push(mat4(HALL.min.x + t, 6, z, 0, 0.6, 12, 0.6)); pipeC.push(PIPE_COL[0]);
   }
-  inst(new THREE.CylinderGeometry(1, 1, 1, 14), std(0xffffff, { roughness: 0.3, metalness: 0.5 }), pipeM, { cast: false, colors: pipeC });
+  inst(hall('Pipe'), enamel, pipeM, { cast: false, colors: pipeC });
 
   // ---- wall cooling fans (rotors animated in update)
   const fans = [];
@@ -441,17 +440,8 @@ export function createStructure(scene, renderer, geo) {
   fanWall(HALL.max.x - FI, HALL.min.z, HALL.max.x - FI, HALL.max.z, -Math.PI / 2);
   fanWall(HALL.min.x, HALL.min.z + FI, HALL.max.x, HALL.min.z + FI, 0);
   fanWall(HALL.min.x, HALL.max.z - FI, HALL.max.x, HALL.max.z - FI, Math.PI);
-  const housingGeo = mergeGeometries([
-    new THREE.CylinderGeometry(5.2, 5.2, 1.6, 28, 1, true).rotateX(Math.PI / 2),
-    new THREE.TorusGeometry(5.2, 0.35, 4, 20),
-    new THREE.CircleGeometry(5.2, 28).translate(0, 0, -0.7),
-  ].map((g) => g.toNonIndexed()));
-  inst(housingGeo, std(0x3a4252, { roughness: 0.5, metalness: 0.5, side: THREE.DoubleSide }), fans.map((f) => mat4(f.x, f.y, f.z, f.yaw, 1, 1, 1)), { cast: false });
-  const rotorGeo = mergeGeometries([
-    new THREE.CylinderGeometry(1, 1, 0.6, 16).rotateX(Math.PI / 2),
-    ...[0, 1, 2, 3, 4].map((k) => new THREE.BoxGeometry(1.3, 3.6, 0.12).translate(0, 2.7, 0).rotateY(0.35).rotateZ((k / 5) * Math.PI * 2)),
-  ].map((g) => g.toNonIndexed()));
-  const rotors = inst(rotorGeo, std(0xd8dde6, { roughness: 0.4, metalness: 0.4 }), fans.map((f) => mat4(f.x, f.y, f.z, f.yaw, 1, 1, 1)), { cast: false });
+  inst(hall('Housing'), enamel, fans.map((f) => mat4(f.x, f.y, f.z, f.yaw, 1, 1, 1)), { cast: false });
+  const rotors = inst(hall('Rotor'), enamel, fans.map((f) => mat4(f.x, f.y, f.z, f.yaw, 1, 1, 1)), { cast: false });
   rotors.frustumCulled = false;
 
   // ---- signs (one atlas, one merged mesh)
@@ -498,7 +488,7 @@ export function createStructure(scene, renderer, geo) {
       tumble: [hash(k * 2.1) * 2 - 1, hash(k * 3.7) * 2 - 1, hash(k * 5.3) * 2 - 1],
     });
   }
-  const roofMesh = inst(new THREE.BoxGeometry(CELL - 0.6, 0.8, CELL - 0.6), std(0x7d8798, { roughness: 0.8 }), roof.map((p) => mat4(p.x, CEILING_Y + 0.4, p.z, 0, 1, 1, 1)), { cast: false });
+  const roofMesh = inst(hall('Roof').scale(CELL - 0.6, 0.8, CELL - 0.6), enamel, roof.map((p) => mat4(p.x, CEILING_Y + 0.4, p.z, 0, 1, 1, 1)), { cast: false });
   roofMesh.frustumCulled = false;
   // sun shafts under the openings: the cracked panels nearest the road, and a spread of the falling ones
   const nearRoad = (p) => roadNear(p.x, p.z, 40);

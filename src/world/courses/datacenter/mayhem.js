@@ -10,6 +10,8 @@
 //   pit    (lap 3) floor section shakes, then drops away: driving in respawns the kart just behind it ('pit')
 // Every obstacle sits on one side of the road and leaves the other side clear.
 import * as THREE from 'three';
+import { assetGeometry } from '../../../assets.js';
+const hall = (name) => assetGeometry('hall', name);
 import { bus } from '../../../bus.js';
 import { rnd } from './subagents.js';
 
@@ -110,24 +112,20 @@ export function createMayhem(scene, ctx) {
     return im;
   };
   // ramp: wedge rising toward +z (direction of travel), 1x1x1 before scaling
-  const wedge = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
-  const wp = wedge.attributes.position;
-  for (let k = 0; k < wp.count; k++) if (wp.getY(k) > 0.5 && wp.getZ(k) < 0) wp.setY(k, 0.04);
-  wedge.computeVertexNormals();
-  const rampMesh = inst(wedge, new THREE.MeshStandardMaterial({ color: 0xd9a21b, metalness: 0.5, roughness: 0.45 }), ramps.length);
-  const rollMesh = inst(new THREE.BoxGeometry(2.2, 2.2, 3.4), new THREE.MeshStandardMaterial({ color: 0x2b3038, metalness: 0.5, roughness: 0.4, emissive: 0x0a3a20 }), rolls.length);
-  const liveMesh = inst(new THREE.BoxGeometry(1, 0.06, 1).translate(0, 0.05, 0), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }), lives.length, false);
+  const rampMesh = inst(hall('Launch'), new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.5, roughness: 0.45 }), ramps.length);
+  const rollMesh = inst(hall('Battery'), new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.5, roughness: 0.4, emissive: 0x0a3a20 }), rolls.length);
+  const liveMesh = inst(hall('Busbar'), new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }), lives.length, false);
   const decalMat = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.2, roughness: 0.08, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
   const decalN = spills.length + fires.length + pits.length;
   const decalMesh = inst(new THREE.CircleGeometry(1, 28).rotateX(-Math.PI / 2).translate(0, 0.03, 0), decalMat, decalN, false);
-  const plateMesh = inst(new THREE.BoxGeometry(1, 0.35, 1), metal.clone(), pits.length);
+  const plateMesh = inst(hall('Hatch'), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.39 }), pits.length);
   const fireG = new THREE.InstancedBufferGeometry().copy(new THREE.PlaneGeometry(1, 1).translate(0, 0.5, 0));
   const firePhase = new Float32Array(Math.max(1, fires.length * 3)).map((_, k) => k * 2.1);
   fireG.setAttribute('aPhase', new THREE.InstancedBufferAttribute(firePhase, 1));
   const fireMat = new THREE.ShaderMaterial({ vertexShader: FIRE_VS, fragmentShader: FIRE_FS, uniforms: { uTime: { value: 0 } },
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
   const fireMesh = inst(fireG, fireMat, fires.length * 3, false);
-  const chunkMesh = inst(new THREE.BoxGeometry(1, 1, 1), metal, CHUNKS);
+  const chunkMesh = inst(hall('Scrap').translate(0, -0.5, 0), metal, CHUNKS);
   const ringMesh = inst(new THREE.RingGeometry(0.78, 1, 32).rotateX(-Math.PI / 2).translate(0, 0.06, 0),
     new THREE.MeshBasicMaterial({ color: 0xff2a1a, transparent: true, opacity: 0.85, toneMapped: false, depthWrite: false }), CHUNKS, false);
   const spillCol = new THREE.Color(0x35c8ff), scorchCol = new THREE.Color(0x0b0a09), holeCol = new THREE.Color(0x000000);
