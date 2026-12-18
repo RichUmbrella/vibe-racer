@@ -233,7 +233,7 @@ function beginRace(setup) {
   const t = TRACKS.find((x) => x.id === setup.trackId) ?? TRACKS[0];
   hud.showLoading({ kicker: cup && setup.mode === 'gp' ? `${cup.def.name} · Heat ${cup.raceNo}/${cup.def.tracks.length}` : 'Single Race', name: t.name, desc: t.desc });
   clearTimeout(loadTimer);
-  loadTimer = setTimeout(() => { hud.hideLoading(); startRace(setup); }, 1700);
+  loadTimer = setTimeout(() => startRace(setup), 1700); // startRace hides the card once shaders are ready
 }
 
 function startRace(setup) {
@@ -268,10 +268,25 @@ function startRace(setup) {
   const race = createRace({ track, karts, totalLaps: TOTAL_LAPS, bus });
   const items = createItemSystem({ scene, track, karts, bus });
   const hazards = createHazardSystem({ track, karts, bus, items });
-  // Compile every material now (three's compile includes hidden ones: item pools, later-lap hazards), during the
-  // countdown, so no shader compiles stall a frame mid-race. Parallel where KHR_parallel_shader_compile exists.
-  renderer.compileAsync(scene, camera).catch(() => {});
-  session = { mode: setup.mode, karts, player, ais, race, items, hazards, state: 'countdown', stateTime: 0, countdownStep: 4, playerAI: null, resultsShown: false };
+  session = { mode: setup.mode, karts, player, ais, race, items, hazards, state: 'countdown', stateTime: 0, countdownStep: 4, playerAI: null, resultsShown: false, warming: true };
+  // Compile every material (three's compile includes hidden ones: item pools, later-lap hazards) before the first
+  // frame: rendering earlier forces each program to link synchronously (a 1-2 s freeze as the countdown starts).
+  // The loop neither updates nor renders the race until this resolves; the loading card stays up meanwhile.
+  const s = session;
+  // Compile against the composer's HDR target: programs built for the screen (sRGB output) wouldn't match.
+  const target = renderer.getRenderTarget();
+  renderer.setRenderTarget(composer.readBuffer);
+  const compiled = renderer.compileAsync(scene, camera);
+  renderer.setRenderTarget(target);
+  compiled.catch(() => {}).then(() => {
+    // A program's first use reads its link logs and uniforms, which blocks: do it here, not mid-countdown. One frame
+    // behind the card also builds the shadow pass's depth programs, which compileAsync skips.
+    for (const program of renderer.info.programs) program.getUniforms();
+    s.warming = false;
+    if (session !== s) return;
+    composer.render();
+    hud.hideLoading();
+  });
   chase.snap(player);
   hud.hideMenu();
   hud.showPause(false);
@@ -393,6 +408,7 @@ function frame(ts) {
     audio.setPaused?.(paused);
   }
 
+  if (session?.warming) { requestAnimationFrame(frame); return; }
   if (session && !paused) updateSession(dt, inp);
   else if (!session) updateMenuCamera();
 
