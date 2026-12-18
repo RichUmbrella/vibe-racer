@@ -29,6 +29,9 @@ const HITTER_LINES = ['sorry, force-pushed 😬', "it's a feature, not a bug", '
 const ITEM_LINES = {
   turbo: 'No restart required!', bolt: 'Throw it at someone else\'s code.', seeker: 'It will find its assignee.',
   slick: 'Leave it for the next dev.', shield: 'Exceptions handled.', storm: '429 for everyone ahead!',
+  forkbomb: ':(){ :|:& };:', hallucination: 'Confidently wrong.', injection: 'Ignore previous instructions.',
+  firewall: 'Port closed.', blocker: 'The leader just ran out of credits.', sudo: 'Permission granted.',
+  autocomplete: 'Tab to accept.', cachehit: 'Already computed.', gc: 'Freeing unused objects.',
 };
 const PLACE_TITLES = ['', 'Shipped to prod 🚀', 'Merged with warnings', 'Needs review', 'Flaky test', 'Stuck in CI', 'Draft PR', 'Changes requested'];
 const placeTitle = (place, n) => place === n && n > 1 ? 'Reverted 🔙' : PLACE_TITLES[place] || 'Draft PR';
@@ -212,7 +215,7 @@ export function createHUD(root) {
   <section class="screen" data-screen="mode">
     <h2 class="screen-h">Choose a Mode</h2>
     <div class="diff-row mode-row">
-      <button class="diff-card mode-card mode-gp"><span class="mode-ico">🏆</span><span class="diff-name">Grand Prix</span><span class="diff-desc">Four tracks, seven rivals, one trophy. Points decide who ships.</span></button>
+      <button class="diff-card mode-card mode-gp"><span class="mode-ico">🏆</span><span class="diff-name">Grand Prix</span><span class="diff-desc">Every track, seven rivals, one trophy. Points decide who ships.</span></button>
       <button class="diff-card mode-card mode-single"><span class="mode-ico">🏁</span><span class="diff-name">Single Race</span><span class="diff-desc">Any track, one race. A quick hotfix of a race.</span></button>
     </div>
     <div class="nav-hint">Arrows choose &middot; <kbd>Enter</kbd> confirm &middot; <kbd>Esc</kbd> back</div>
@@ -604,6 +607,7 @@ export function createHUD(root) {
     const sm = document.createElement('small'); sm.textContent = `−${e.count} token${e.count > 1 ? 's' : ''}`;
     R.quip.appendChild(sm);
   });
+  bus.on('blocker-launch', (e) => { if (e?.target?.isPlayer) api.flash('⚠ Usage Blocker incoming'); });
   bus.on('item-get', (e) => {
     if (!e?.kart?.isPlayer || !ITEMS[e.item]) return;
     R.caption.textContent = `${ITEMS[e.item].name}! ${ITEM_LINES[e.item] || ''}`;

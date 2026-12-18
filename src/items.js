@@ -3,16 +3,21 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { MAX_TOKENS } from './data.js';
+import { closestResult } from './world/centerline.js';
 
-const ITEM_IDS = ['turbo', 'bolt', 'seeker', 'slick', 'shield', 'storm'];
+const ITEM_IDS = ['turbo', 'bolt', 'seeker', 'slick', 'shield', 'storm', 'forkbomb', 'hallucination', 'injection', 'firewall', 'blocker', 'sudo', 'autocomplete', 'cachehit', 'gc'];
 const PICK_DIST = 2.2, ROULETTE = 1.4, BOX_RESPAWN = 3, BOX_SHATTER = 0.18, BOX_POP = 0.45;
 const MAX_SLICKS = 20, BUBBLES = 5, SHIELD_TIME = 8, SHIELD_POP = 0.28;
 const BOLT_R = 0.7, SEEKER_R = 0.6, SLICK_R = 1.1, TRAIL_N = 22;
+const SWARM_N = 24, SWARM_MAX = 2, SWARM_HIST = 64, SWIRL_T = 1, BURST_T = 0.45;
+const MAX_FAKES = 8, FAKE_LIFE = 20, MAX_WALLS = 6, WALL_W = 7, WALL_H = 2.4, WALL_LIFE = 12, GC_R = 40, GC_PROJ_R = 25;
 
 // place weighting: f = 0 leader .. 1 last
 function rollItem(place, count) {
   const f = count > 1 ? Math.min(1, Math.max(0, (place - 1) / (count - 1))) : 0;
-  const w = [1 + 3 * f, 3 - 2 * f, 0.3 + 2.7 * f, 3 - 2.5 * f, 3 - 2.4 * f, f > 0.4 ? 2.2 * (f - 0.4) / 0.6 : 0];
+  const w = [1 + 3 * f, 3 - 2 * f, 0.3 + 2.7 * f, 3 - 2.5 * f, 3 - 2.4 * f, f > 0.4 ? 2.2 * (f - 0.4) / 0.6 : 0,
+    0.4 + 2 * f, 2.5 - 2 * f, 0.4 + 1.6 * f, 2 - 1.5 * f, f > 0.55 ? 1.6 * (f - 0.55) / 0.45 : 0,
+    f > 0.6 ? 2 * (f - 0.6) / 0.4 : 0, f > 0.5 ? 2 * (f - 0.5) / 0.5 : 0, 1 + f, 1.5 - 0.5 * f];
   let r = Math.random() * w.reduce((a, b) => a + b, 0);
   for (let i = 0; i < w.length; i++) { r -= w[i]; if (r <= 0) return ITEM_IDS[i]; }
   return 'turbo';
@@ -24,6 +29,7 @@ const HUE_GLSL = /* glsl */`vec3 hue(float h){ return clamp(abs(mod(h*6.0+vec3(0
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _e = new THREE.Euler(), _s = new THREE.Vector3();
 const _p = new THREE.Vector3(), _d = new THREE.Vector3(), _d2 = new THREE.Vector3();
 const ZERO_M = new THREE.Matrix4().makeScale(0, 0, 0);
+const _cSeek = closestResult(), _cGround = closestResult(), _cSwarm = closestResult();
 
 export function createItemSystem({ scene, track, karts, bus }) {
   const uTime = { value: 0 };
@@ -202,19 +208,20 @@ export function createItemSystem({ scene, track, karts, bus }) {
 
   function updateTokens(dt) {
     const spin = time * 2.6;
-    tokens.forEach((tk, i) => {
+    for (let i = 0; i < tokens.length; i++) { // indexed loops: the forEach + for-of version allocated iterators every frame
+      const tk = tokens[i];
       tk.t += dt;
       if (tk.live) {
-        for (const k of karts) if (touching(k, tk.pos)) { tk.live = false; tk.t = 0; grabToken(k); break; }
+        for (let n = 0; n < karts.length; n++) if (touching(karts[n], tk.pos)) { tk.live = false; tk.t = 0; grabToken(karts[n]); break; }
       } else if (tk.t > TOKEN_RESPAWN) { tk.live = true; tk.t = 0; }
-      if (!tk.live) { tokenMesh.setMatrixAt(i, ZERO_M); return; }
+      if (!tk.live) { tokenMesh.setMatrixAt(i, ZERO_M); continue; }
       const pop = Math.min(1, tk.t / BOX_POP);
       _p.set(tk.pos.x, tk.pos.y + Math.sin(time * 2.4 + tk.phase) * 0.18, tk.pos.z);
       _q.setFromEuler(_e.set(0, spin + tk.phase, 0));
       tokenMesh.setMatrixAt(i, _m.compose(_p, _q, _s.setScalar(pop)));
-    });
-    scatter.forEach((s, j) => {
-      const i = tokens.length + j;
+    }
+    for (let j = 0; j < SCATTER_N; j++) {
+      const s = scatter[j], i = tokens.length + j;
       if (s.active) {
         s.age += dt;
         s.vel.y -= 22 * dt;
@@ -222,14 +229,14 @@ export function createItemSystem({ scene, track, karts, bus }) {
         if (s.pos.y < s.ground) { s.pos.y = s.ground; s.vel.multiplyScalar(0.4); s.vel.y = Math.abs(s.vel.y) * 0.5; }
         if (s.age > SCATTER_LIFE) s.active = false;
         else if (s.age > 0.4) {
-          for (const k of karts) if ((k !== s.owner || s.age > 1.5) && touching(k, s.pos)) { s.active = false; grabToken(k); break; }
+          for (let n = 0; n < karts.length; n++) { const k = karts[n]; if ((k !== s.owner || s.age > 1.5) && touching(k, s.pos)) { s.active = false; grabToken(k); break; } }
         }
       }
       // blink out during the last 1.5 s
-      if (!s.active || (s.age > SCATTER_LIFE - 1.5 && Math.sin(s.age * 30) < 0)) { tokenMesh.setMatrixAt(i, ZERO_M); return; }
+      if (!s.active || (s.age > SCATTER_LIFE - 1.5 && Math.sin(s.age * 30) < 0)) { tokenMesh.setMatrixAt(i, ZERO_M); continue; }
       _q.setFromEuler(_e.set(0, time * 6 + j, 0));
       tokenMesh.setMatrixAt(i, _m.compose(s.pos, _q, _s.setScalar(1)));
-    });
+    }
     tokenMesh.instanceMatrix.needsUpdate = true;
   }
 
@@ -272,6 +279,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
   function popShield(k, s) { s.shieldTime = 0; s.pop = SHIELD_POP; k.shielded = false; }
   function consumeShield(k) { popShield(k, state(k)); bus.emit('shield-block', { kart: k }); }
   function applyHit(k, by, item, duration) {
+    if (k.sudoTime > 0) return false;
     if (k.shielded) { consumeShield(k); return false; }
     k.spinOut(duration);
     bus.emit('hit', { kart: k, by, item });
@@ -318,6 +326,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
         }
         pos.needsUpdate = true;
       },
+      reset(p) { for (const q of pts) q.copy(p); this.push(p); },
       dispose() { scene.remove(mesh); geo.dispose(); },
     };
   }
@@ -350,36 +359,47 @@ export function createItemSystem({ scene, track, karts, bus }) {
   const sparkGeo = keep(new THREE.OctahedronGeometry(0.13));
   const sparkMat = keep(new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 2.4, 0.6) }));
 
-  const projectiles = [];
-  function fire(kart, type) {
-    const fx = Math.sin(kart.heading), fz = Math.cos(kart.heading);
-    const g = add(new THREE.Group());
-    const p = {
-      type, owner: kart, group: g, age: 0, hint: kart.trackIndex >= 0 ? kart.trackIndex : undefined,
-      pos: new THREE.Vector3(kart.position.x + fx * (kart.radius + 1.3), kart.position.y, kart.position.z + fz * (kart.radius + 1.3)),
-      dir: new THREE.Vector3(fx, 0, fz), speed: 0, target: null, spin: null, sparks: [],
-    };
+  // pooled: Fork Bomb fires 3 at once, so no per-shot meshes/geometry
+  const projectiles = []; // active ones
+  function makeProjectile(type) {
+    const g = add(new THREE.Group()); g.visible = false;
+    const p = { type, owner: null, group: g, age: 0, hint: undefined, pos: new THREE.Vector3(), dir: new THREE.Vector3(), speed: 0, target: null, spin: null, sparks: [], active: false };
     p.hazard = { position: p.pos, radius: type === 'bolt' ? BOLT_R + 0.5 : SEEKER_R + 0.6 };
     if (type === 'bolt') {
-      p.speed = 1.6 * kart.maxSpeed; p.life = 7; p.height = 0.45; p.immune = 0.6; p.radius = BOLT_R;
+      p.life = 7; p.height = 0.45; p.immune = 0.6; p.radius = BOLT_R;
       p.spin = new THREE.Group();
       p.spin.add(new THREE.Mesh(discGeo, discMat), new THREE.Mesh(rimGeo, hotMat));
       g.add(p.spin);
       p.trail = createTrail(boltTrailMat, 0.55, p.pos);
     } else {
-      p.speed = 1.5 * kart.maxSpeed; p.life = 12; p.height = 0.9; p.immune = 1.0; p.radius = SEEKER_R;
-      p.target = kart.place > 1 ? karts.find((o) => o.place === kart.place - 1 && o !== kart) || null : null;
+      p.life = 12; p.height = 0.9; p.immune = 1.0; p.radius = SEEKER_R;
       p.spin = new THREE.Mesh(orbGeo, orbMat);
       g.add(p.spin);
-      for (let i = 0; i < 3; i++) { const s = new THREE.Mesh(sparkGeo, sparkMat); g.add(s); p.sparks.push(s); }
+      for (let i = 0; i < 3; i++) { const sp = new THREE.Mesh(sparkGeo, sparkMat); g.add(sp); p.sparks.push(sp); }
       p.trail = createTrail(seekTrailMat, 0.4, p.pos);
     }
+    p.trail.mesh.visible = false;
+    return p;
+  }
+  const pools = { bolt: Array.from({ length: 12 }, () => makeProjectile('bolt')), seeker: Array.from({ length: 6 }, () => makeProjectile('seeker')) };
+  function fire(kart, type, ang = 0) {
+    const pool = pools[type];
+    let p = pool.find((x) => !x.active);
+    if (!p) { p = pool.reduce((a, b) => (b.age > a.age ? b : a)); removeProjectile(projectiles.indexOf(p)); } // recycle the oldest
+    const h = kart.heading + ang, fx = Math.sin(h), fz = Math.cos(h);
+    p.active = true; p.owner = kart; p.age = 0; p.hint = kart.trackIndex >= 0 ? kart.trackIndex : undefined;
+    p.pos.set(kart.position.x + fx * (kart.radius + 1.3), kart.position.y, kart.position.z + fz * (kart.radius + 1.3));
+    p.dir.set(fx, 0, fz);
+    p.speed = (type === 'bolt' ? 1.6 : 1.5) * kart.maxSpeed;
+    p.target = type === 'seeker' && kart.place > 1 ? karts.find((o) => o.place === kart.place - 1 && o !== kart) || null : null;
     groundFollow(p, 0);
+    p.group.position.copy(p.pos); p.group.visible = true;
+    p.trail.reset(p.pos); p.trail.mesh.visible = true;
     projectiles.push(p);
   }
 
   function groundFollow(p, dt) {
-    const c = track.getClosest(p.pos, p.hint);
+    const c = track.getClosest(p.pos, p.hint, _cGround);
     p.hint = c.index;
     const lim = track.wallLimit - p.radius - 0.2;
     if (Math.abs(c.lateral) > lim) {
@@ -395,11 +415,10 @@ export function createItemSystem({ scene, track, karts, bus }) {
     return c;
   }
 
-  function removeProjectile(i) {
+  function removeProjectile(i) { // swap-remove: callers iterate backwards
     const p = projectiles[i];
-    p.trail.dispose(); scene.remove(p.group);
-    owned.splice(owned.indexOf(p.group), 1); owned.splice(owned.indexOf(p.trail.mesh), 1);
-    projectiles.splice(i, 1);
+    p.active = false; p.group.visible = false; p.trail.mesh.visible = false;
+    projectiles[i] = projectiles[projectiles.length - 1]; projectiles.pop();
   }
 
   function updateProjectiles(dt) {
@@ -407,7 +426,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
       const p = projectiles[i];
       p.age += dt;
       if (p.type === 'seeker') {
-        const c = track.getClosest(p.pos, p.hint);
+        const c = track.getClosest(p.pos, p.hint, _cSeek);
         p.hint = c.index;
         const t = p.target;
         let rate = 3.5;
@@ -582,6 +601,322 @@ export function createItemSystem({ scene, track, karts, bus }) {
     }
   }
 
+  // ---------- Usage Blocker: a stream of obviously-bad tokens that flows down the track to the leader ----------
+  const blockTex = keep((() => {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 256;
+    const g = c.getContext('2d');
+    const syms = ['429', '-$', '⚠', '∅', '🚫', '402', 'OUT OF\nCREDITS', '✕'];
+    const bgs = [['#ff5a5a', '#6a0010'], ['#c060ff', '#33005a'], ['#3a3a46', '#050508']];
+    syms.forEach((sym, k) => {
+      const x = (k % 4) * 128 + 64, y = Math.floor(k / 4) * 128 + 64, [c0, c1] = bgs[k % 3];
+      const gr = g.createRadialGradient(x - 16, y - 18, 6, x, y, 60);
+      gr.addColorStop(0, c0); gr.addColorStop(1, c1);
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y, 58, 0, Math.PI * 2); g.fill();
+      g.lineWidth = 6; g.strokeStyle = '#ff2a3a'; g.stroke();
+      const lines = sym.split('\n'), fs = lines.length > 1 ? 24 : sym.length > 2 ? 44 : 62;
+      g.font = `bold ${fs}px ui-monospace, Menlo, Consolas, monospace`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#fff';
+      lines.forEach((l, j) => g.fillText(l, x, y + (j - (lines.length - 1) / 2) * fs * 1.05));
+    });
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  })());
+  const swarmGeo = keep(new THREE.PlaneGeometry(1, 1));
+  const cellAttr = new THREE.InstancedBufferAttribute(new Float32Array(SWARM_N * SWARM_MAX), 1);
+  for (let i = 0; i < SWARM_N * SWARM_MAX; i++) cellAttr.setX(i, (i * 5) % 8);
+  swarmGeo.setAttribute('aCell', cellAttr);
+  const swarmMat = keep(new THREE.ShaderMaterial({
+    uniforms: { uMap: { value: blockTex } },
+    vertexShader: /* glsl */`
+      attribute float aCell; varying vec2 vUv;
+      void main(){ // camera-facing disc: one draw call for every token
+        vec4 c = modelViewMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        c.xy += position.xy * length(instanceMatrix[0].xyz);
+        vUv = vec2((uv.x + mod(aCell, 4.0)) * 0.25, (uv.y + 1.0 - floor(aCell / 4.0)) * 0.5);
+        gl_Position = projectionMatrix * c;
+      }`,
+    fragmentShader: /* glsl */`
+      uniform sampler2D uMap; varying vec2 vUv;
+      void main(){ vec4 t = texture2D(uMap, vUv); if (t.a < 0.45) discard; gl_FragColor = vec4(t.rgb * 1.7, 1.0); }`,
+  }));
+  const swarmMesh = add(new THREE.InstancedMesh(swarmGeo, swarmMat, SWARM_N * SWARM_MAX));
+  swarmMesh.frustumCulled = false;
+  for (let i = 0; i < SWARM_N * SWARM_MAX; i++) swarmMesh.setMatrixAt(i, ZERO_M);
+  const v3s = (n) => Array.from({ length: n }, () => new THREE.Vector3());
+  const swarms = Array.from({ length: SWARM_MAX }, () => ({
+    active: false, drawn: false, owner: null, target: null, phase: 0, t: 0, pt: 0, hint: undefined, speed: 0,
+    head: new THREE.Vector3(), dir: new THREE.Vector3(), center: new THREE.Vector3(), hist: v3s(SWARM_HIST), hi: 0,
+    cur: v3s(SWARM_N), from: v3s(SWARM_N), seed: new Float32Array(SWARM_N),
+  }));
+  function leaderFor(k) { // whoever is 1st, or 2nd if k is leading
+    let best = null;
+    for (const o of karts) if (o !== k && !o.finished && (!best || o.place < best.place)) best = o;
+    return best;
+  }
+  function launchBlocker(k) {
+    const w = swarms.find((x) => !x.active) || swarms[0];
+    w.active = true; w.owner = k; w.target = leaderFor(k); w.phase = 0; w.t = 0; w.pt = 0;
+    w.hint = k.trackIndex >= 0 ? k.trackIndex : undefined; w.speed = 2 * k.maxSpeed;
+    w.head.set(k.position.x, k.position.y + 1.5, k.position.z); w.dir.set(Math.sin(k.heading), 0, Math.cos(k.heading));
+    for (const h of w.hist) h.copy(w.head);
+    for (let i = 0; i < SWARM_N; i++) { w.seed[i] = Math.random() * 6.28; w.cur[i].copy(w.head); }
+    if (w.target) bus.emit('blocker-launch', { kart: k, target: w.target });
+  }
+  function blockerHit(w) {
+    const t = w.target;
+    bus.emit('explosion', { position: w.center.clone() });
+    if (t.sudoTime > 0) return; // sudo is the only counter; a shield doesn't help
+    const n = t.tokens | 0;
+    t.tokens = 0;
+    if (n) bus.emit('tokens-lost', { kart: t, count: n }); // before spinOut, which would drop up to 3 again
+    t.invulnTime = 0; t.spinTime = 0;
+    t.spinOut(2.2);
+    t.velocity.multiplyScalar(0.2);
+    bus.emit('hit', { kart: t, by: w.owner, item: 'blocker' });
+    bus.emit('blocker-hit', { kart: t, by: w.owner, position: t.position });
+  }
+  function updateSwarms(dt) {
+    let dirty = false;
+    for (let si = 0; si < SWARM_MAX; si++) {
+      const w = swarms[si], base = si * SWARM_N;
+      if (!w.active) {
+        if (w.drawn) { for (let i = 0; i < SWARM_N; i++) swarmMesh.setMatrixAt(base + i, ZERO_M); w.drawn = false; dirty = true; }
+        continue;
+      }
+      w.t += dt; w.pt += dt; w.drawn = dirty = true;
+      if (w.phase === 0) { // flowing down the track
+        const lead = leaderFor(w.owner);
+        if (lead && lead !== w.target) { w.target = lead; bus.emit('blocker-launch', { kart: w.owner, target: lead }); }
+        const tg = w.target;
+        if (!tg || w.t > 25) { w.phase = 2; w.pt = 0; w.center.copy(w.head); for (let i = 0; i < SWARM_N; i++) w.from[i].copy(w.cur[i]); }
+        else {
+          const c = track.getClosest(w.head, w.hint, _cSwarm);
+          w.hint = c.index;
+          _d.set(tg.position.x - w.head.x, 0, tg.position.z - w.head.z);
+          const dist = _d.length();
+          if (dist < 30) _d.multiplyScalar(1 / Math.max(dist, 1e-3));
+          else _d.set(c.tangent.x - c.right.x * c.lateral * 0.15, 0, c.tangent.z - c.right.z * c.lateral * 0.15).normalize();
+          w.dir.lerp(_d, Math.min(1, (dist < 30 ? 12 : 6) * dt)).setY(0).normalize();
+          w.head.addScaledVector(w.dir, Math.min(w.speed * dt, Math.max(dist, 0.5)));
+          w.head.y += ((dist < 30 ? tg.position.y + 1.2 : c.point.y + 1.8) - w.head.y) * Math.min(1, 8 * dt);
+          w.hi = (w.hi + 1) % SWARM_HIST; w.hist[w.hi].copy(w.head);
+          for (let i = 0; i < SWARM_N; i++) { // tokens ride the head's path with a sine snake so it reads as a stream
+            const h = w.hist[(w.hi - i * 2 + SWARM_HIST * 2) % SWARM_HIST], wob = Math.sin(time * 7 + i * 0.6 + w.seed[i]) * 1.3;
+            w.cur[i].set(h.x + w.dir.z * wob, h.y + Math.sin(time * 5 + w.seed[i]) * 0.6, h.z - w.dir.x * wob);
+          }
+          if (dist < 2.5) { w.phase = 1; w.pt = 0; for (let i = 0; i < SWARM_N; i++) w.from[i].copy(w.cur[i]); }
+        }
+      } else if (w.phase === 1) { // tightening swirl around the leader
+        const tg = w.target, u = Math.min(1, w.pt / SWIRL_T), blend = Math.min(1, w.pt / 0.25);
+        w.center.set(tg.position.x, tg.position.y + 1, tg.position.z);
+        for (let i = 0; i < SWARM_N; i++) {
+          const a = (i / SWARM_N) * 6.283 + w.pt * (6 + 5 * u), r = 3.6 * (1 - 0.65 * u);
+          _p.set(w.center.x + Math.cos(a) * r, w.center.y + Math.sin(a * 2 + w.seed[i]) * 0.9 * (1 - u), w.center.z + Math.sin(a) * r);
+          w.cur[i].lerpVectors(w.from[i], _p, blend);
+        }
+        if (w.pt >= SWIRL_T) { blockerHit(w); w.phase = 2; w.pt = 0; for (let i = 0; i < SWARM_N; i++) w.from[i].copy(w.cur[i]); }
+      } else { // burst outward and shrink away
+        for (let i = 0; i < SWARM_N; i++) {
+          _d.subVectors(w.from[i], w.center).setY(0.3).normalize();
+          w.cur[i].copy(w.from[i]).addScaledVector(_d, w.pt * 16);
+        }
+        if (w.pt >= BURST_T) w.active = false;
+      }
+      for (let i = 0; i < SWARM_N; i++) {
+        const age = w.t - i * 0.035;
+        let sc = 0;
+        if (age > 0) { const x = Math.min(1, age / 0.2) - 1; sc = 0.85 * (1 + 3.2 * x * x * x + 2.2 * x * x); } // stagger + easeOutBack pop
+        if (w.phase === 2) sc *= Math.max(0, 1 - w.pt / BURST_T);
+        swarmMesh.setMatrixAt(base + i, _m.makeScale(sc, sc, sc).setPosition(w.cur[i]));
+      }
+    }
+    if (dirty) swarmMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  // ---------- Hallucination: fake item boxes (same glass box, faint red glitch) ----------
+  const fakeGeo = keep(shellGeo.clone());
+  const fakeAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_FAKES * 2), 2);
+  fakeAttr.setUsage(THREE.DynamicDrawUsage);
+  fakeGeo.setAttribute('aBox', fakeAttr);
+  const fakeMat = keep(shellMat.clone());
+  fakeMat.uniforms.uTime = uTime;
+  fakeMat.fragmentShader = fakeMat.fragmentShader.replace('gl_FragColor = vec4(col,',
+    'col = mix(col, col.grb * vec3(1.7, 0.5, 0.5) + vec3(0.25, 0.0, 0.02), 0.3 + 0.45 * step(0.93, fract(uTime * 2.3 + vBox.x)));\n        gl_FragColor = vec4(col,');
+  const fakeCoreGeo = keep(coreGeo.clone());
+  const fakeCoreAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_FAKES), 1);
+  fakeCoreGeo.setAttribute('aPhase', fakeCoreAttr);
+  const fakeShells = add(new THREE.InstancedMesh(fakeGeo, fakeMat, MAX_FAKES));
+  const fakeCores = add(new THREE.InstancedMesh(fakeCoreGeo, coreMat, MAX_FAKES));
+  fakeShells.frustumCulled = fakeCores.frustumCulled = false; fakeShells.renderOrder = 2;
+  const fakes = Array.from({ length: MAX_FAKES }, (_, i) => {
+    fakeShells.setMatrixAt(i, ZERO_M); fakeCores.setMatrixAt(i, ZERO_M);
+    const pos = new THREE.Vector3();
+    return { active: false, popping: false, pos, owner: null, age: 0, t: 0, phase: 0, hazard: { position: pos, radius: 1.8 } };
+  });
+  function dropFake(kart) {
+    const f = fakes.find((x) => !x.active) || fakes.reduce((a, b) => (b.age > a.age ? b : a));
+    const i = fakes.indexOf(f);
+    f.active = true; f.popping = false; f.owner = kart; f.age = 0; f.t = 0; f.phase = Math.random() * 6.28;
+    f.pos.set(kart.position.x - Math.sin(kart.heading) * 2.5, kart.position.y, kart.position.z - Math.cos(kart.heading) * 2.5);
+    f.pos.y = track.getClosest(f.pos, kart.trackIndex >= 0 ? kart.trackIndex : undefined).point.y;
+    fakeAttr.setX(i, f.phase); fakeCoreAttr.setX(i, f.phase); fakeCoreAttr.needsUpdate = true;
+  }
+  function updateFakes(dt) {
+    for (let i = 0; i < MAX_FAKES; i++) {
+      const f = fakes[i];
+      if (f.active) {
+        f.age += dt; f.t += dt;
+        if (f.popping) { if (f.t > BOX_SHATTER) f.active = false; }
+        else if (f.age > FAKE_LIFE) f.active = false;
+        else {
+          for (const k of karts) {
+            if ((k === f.owner && f.age < 1) || k.spinTime > 0) continue;
+            const dx = k.position.x - f.pos.x, dz = k.position.z - f.pos.z;
+            if (dx * dx + dz * dz < PICK_DIST * PICK_DIST && Math.abs(k.position.y - f.pos.y) < 4) {
+              applyHit(k, f.owner, 'hallucination', 1.1);
+              bus.emit('explosion', { position: new THREE.Vector3(f.pos.x, f.pos.y + 1.3, f.pos.z) });
+              f.popping = true; f.t = 0; break;
+            }
+          }
+        }
+      }
+      if (!f.active) { fakeShells.setMatrixAt(i, ZERO_M); fakeCores.setMatrixAt(i, ZERO_M); continue; }
+      let sc = 1, alpha = 1;
+      if (f.popping) { const x = f.t / BOX_SHATTER; sc = 1 + 0.8 * x; alpha = 1 - x; }
+      else if (f.age < BOX_POP) { const x = f.age / BOX_POP - 1; sc = 1 + 3.2 * x * x * x + 2.2 * x * x; }
+      const jit = Math.sin(time * 37 + f.phase) > 0.9 ? 0.14 : 0; // the glitch: a tiny periodic jump
+      _p.set(f.pos.x + jit, f.pos.y + 1.3 + Math.sin(time * 2.2 + f.phase) * 0.22, f.pos.z - jit);
+      _q.setFromEuler(_e.set(0.22 * Math.sin(time + f.phase), time * 1.3 + f.phase, 0.18));
+      fakeShells.setMatrixAt(i, _m.compose(_p, _q, _s.setScalar(sc)));
+      _q.setFromEuler(_e.set(0.22 * Math.sin(time + f.phase), time * 1.3 + f.phase, time * 3 + f.phase));
+      fakeCores.setMatrixAt(i, _m.compose(_p, _q, _s.setScalar(f.popping ? 1 - f.t / BOX_SHATTER : sc)));
+      fakeAttr.setY(i, alpha);
+    }
+    fakeShells.instanceMatrix.needsUpdate = fakeCores.instanceMatrix.needsUpdate = fakeAttr.needsUpdate = true;
+  }
+
+  // ---------- Firewall: a short glowing wall across one lane ----------
+  const wallGeo = keep(new THREE.PlaneGeometry(WALL_W, WALL_H).translate(0, WALL_H / 2, 0));
+  const wallFade = new THREE.InstancedBufferAttribute(new Float32Array(MAX_WALLS), 1);
+  wallFade.setUsage(THREE.DynamicDrawUsage);
+  wallGeo.setAttribute('aFade', wallFade);
+  const wallMat = keep(new THREE.ShaderMaterial({
+    uniforms: { uTime },
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+    vertexShader: /* glsl */`attribute float aFade; varying vec2 vUv; varying float vF;
+      void main(){ vUv = uv; vF = aFade; gl_Position = projectionMatrix * viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0); }`,
+    fragmentShader: /* glsl */`uniform float uTime; varying vec2 vUv; varying float vF;
+      void main(){
+        vec2 g = vec2(vUv.x * 14.0, vUv.y * 5.0 - uTime * 0.8);
+        float grid = max(smoothstep(0.86, 1.0, abs(fract(g.x) - 0.5) * 2.0), smoothstep(0.8, 1.0, abs(fract(g.y) - 0.5) * 2.0));
+        float scan = 0.5 + 0.5 * sin(vUv.y * 80.0 - uTime * 12.0);
+        float edge = smoothstep(0.88, 1.0, max(abs(vUv.x - 0.5) * 2.0, vUv.y));
+        vec3 col = vec3(2.6, 0.7, 0.15) * (0.3 * (1.0 - vUv.y) + 0.15 * scan + 0.9 * grid + 1.3 * edge);
+        gl_FragColor = vec4(col, vF);
+      }`,
+  }));
+  const wallMesh = add(new THREE.InstancedMesh(wallGeo, wallMat, MAX_WALLS));
+  wallMesh.frustumCulled = false; wallMesh.renderOrder = 3;
+  const UP = new THREE.Vector3(0, 1, 0);
+  const walls = Array.from({ length: MAX_WALLS }, (_, i) => {
+    wallMesh.setMatrixAt(i, ZERO_M);
+    return { active: false, owner: null, age: 0, pos: new THREE.Vector3(), right: new THREE.Vector3(), tan: new THREE.Vector3(), quat: new THREE.Quaternion(),
+      hz: [-1, 0, 1].map(() => ({ position: new THREE.Vector3(), radius: 2.0 })) };
+  });
+  function dropWall(kart) {
+    const w = walls.find((x) => !x.active) || walls.reduce((a, b) => (b.age > a.age ? b : a));
+    _p.set(kart.position.x - Math.sin(kart.heading) * 3, kart.position.y, kart.position.z - Math.cos(kart.heading) * 3);
+    const c = track.getClosest(_p, kart.trackIndex >= 0 ? kart.trackIndex : undefined), W = track.wallLimit, half = WALL_W / 2;
+    let L = Math.max(-W + half, Math.min(W - half, c.lateral));
+    const need = 8 + half - W; // keep a gap of at least 8 on one side: |L| >= need
+    if (Math.abs(L) < need) L = (L < 0 ? -1 : 1) * Math.min(need, W - half);
+    w.active = true; w.owner = kart; w.age = 0;
+    w.right.set(c.right.x, 0, c.right.z).normalize();
+    w.tan.crossVectors(w.right, UP);
+    w.quat.setFromRotationMatrix(_m.makeBasis(w.right, UP, w.tan));
+    w.pos.copy(c.point).addScaledVector(w.right, L);
+    w.hz.forEach((h, j) => h.position.copy(w.pos).addScaledVector(w.right, (j - 1) * WALL_W / 3));
+  }
+  function updateWalls(dt) {
+    for (let i = 0; i < MAX_WALLS; i++) {
+      const w = walls[i];
+      if (w.active && (w.age += dt) > WALL_LIFE) w.active = false;
+      if (!w.active) { wallMesh.setMatrixAt(i, ZERO_M); continue; }
+      for (const k of karts) {
+        if (k === w.owner && w.age < 1) continue;
+        const rx = k.position.x - w.pos.x, rz = k.position.z - w.pos.z;
+        const u = rx * w.right.x + rz * w.right.z, v = rx * w.tan.x + rz * w.tan.z, reach = k.radius + 0.35;
+        if (Math.abs(u) > WALL_W / 2 + k.radius * 0.6 || Math.abs(v) > reach || Math.abs(k.position.y - w.pos.y) > 3) continue;
+        const vn = k.velocity.x * w.tan.x + k.velocity.z * w.tan.z;
+        const side = v !== 0 ? Math.sign(v) : (vn > 0 ? -1 : 1);
+        k.position.x += w.tan.x * (side * reach - v); k.position.z += w.tan.z * (side * reach - v);
+        if (vn * side < 0) { k.velocity.x -= w.tan.x * vn * 1.3; k.velocity.z -= w.tan.z * vn * 1.3; } // bounce off, not through
+        k.velocity.multiplyScalar(0.4);
+        bus.emit('wall-hit', { kart: k, strength: 0.9 });
+      }
+      const grow = Math.min(1, w.age / 0.25);
+      wallFade.setX(i, grow * (WALL_LIFE - w.age < 1.5 ? 0.55 + 0.45 * Math.sin(w.age * 30) : 1));
+      wallMesh.setMatrixAt(i, _m.compose(w.pos, w.quat, _s.set(1, grow, 1)));
+    }
+    wallMesh.instanceMatrix.needsUpdate = wallFade.needsUpdate = true;
+  }
+
+  // ---------- Prompt Injection label, Garbage Collector sweep ring ----------
+  const injTex = keep((() => {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 128;
+    const g = c.getContext('2d');
+    g.fillStyle = 'rgba(10,0,14,0.78)'; g.fillRect(0, 14, 512, 100);
+    g.font = 'bold 34px ui-monospace, Menlo, Consolas, monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    for (const [dx, col] of [[-3, '#ff2a6a'], [3, '#2affd0'], [0, '#ffffff']]) { // chromatic split for the glitch look
+      g.fillStyle = col; g.fillText('IGNORE PREVIOUS', 256 + dx, 46); g.fillText('INSTRUCTIONS', 256 - dx, 84);
+    }
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  })());
+  const injMat = keep(new THREE.SpriteMaterial({ map: injTex, transparent: true, depthWrite: false }));
+  function injSprite(s) {
+    if (!s.injSprite) { s.injSprite = add(new THREE.Sprite(injMat)); s.injSprite.scale.set(4.4, 1.1, 1); s.injSprite.renderOrder = 4; }
+    return s.injSprite;
+  }
+  function inject(k) {
+    const t = karts.find((o) => o !== k && o.place === (k.place > 1 ? k.place - 1 : 2));
+    if (!t || t.sudoTime > 0) return;
+    if (t.shielded) { consumeShield(t); return; }
+    t.scrambleTime = 2.5;
+    bus.emit('injected', { kart: t, by: k });
+  }
+  const ringGeo = keep(new THREE.RingGeometry(0.9, 1, 64).rotateX(-Math.PI / 2));
+  const rings = Array.from({ length: 3 }, () => {
+    const mat = keep(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.5, 2.4, 1.6), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+    const mesh = add(new THREE.Mesh(ringGeo, mat));
+    mesh.visible = false; mesh.frustumCulled = false;
+    return { mesh, mat, t: 0, kart: null };
+  });
+  const near2 = (a, b, r) => { const dx = a.x - b.x, dz = a.z - b.z; return dx * dx + dz * dz < r * r && Math.abs(a.y - b.y) < 8; };
+  function collectGarbage(k) {
+    for (const s of slicks) if (s.active && near2(s.pos, k.position, GC_R)) s.active = false;
+    for (const f of fakes) if (f.active && near2(f.pos, k.position, GC_R)) f.active = false;
+    for (const w of walls) if (w.active && near2(w.pos, k.position, GC_R)) w.active = false;
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const p = projectiles[i];
+      if (p.owner !== k && near2(p.pos, k.position, GC_PROJ_R)) removeProjectile(i);
+    }
+    k.invulnTime = Math.max(k.invulnTime, 2);
+    const r = rings.find((x) => !x.mesh.visible) || rings[0];
+    r.kart = k; r.t = 0; r.mesh.visible = true;
+    bus.emit('gc-sweep', { kart: k });
+  }
+  function updateRings(dt) {
+    for (const r of rings) {
+      if (!r.mesh.visible) continue;
+      r.t += dt;
+      const x = r.t / 0.6;
+      if (x >= 1) { r.mesh.visible = false; continue; }
+      r.mesh.position.set(r.kart.position.x, r.kart.position.y + 0.15, r.kart.position.z);
+      r.mesh.scale.setScalar(1 + (GC_R - 1) * (1 - (1 - x) * (1 - x)));
+      r.mat.opacity = 1 - x;
+    }
+  }
+
   // ---------- using items ----------
   function useItem(k) {
     const item = k.item;
@@ -599,6 +934,15 @@ export function createItemSystem({ scene, track, karts, bus }) {
       }
       bus.emit('storm', { kart: k });
     }
+    else if (item === 'forkbomb') { fire(k, 'bolt', -0.22); fire(k, 'bolt', 0); fire(k, 'bolt', 0.22); }
+    else if (item === 'blocker') launchBlocker(k);
+    else if (item === 'hallucination') dropFake(k);
+    else if (item === 'injection') inject(k);
+    else if (item === 'firewall') dropWall(k);
+    else if (item === 'sudo') k.sudoTime = 6;
+    else if (item === 'autocomplete') { k.autoTime = 3; state(k).autoBoost = 0; }
+    else if (item === 'cachehit') { for (let n = 0; n < 3; n++) grabToken(k); k.boost(0.8, 0.8, 'item'); }
+    else if (item === 'gc') collectGarbage(k);
   }
 
   function updateKarts(dt) {
@@ -620,9 +964,23 @@ export function createItemSystem({ scene, track, karts, bus }) {
         s.shieldTime -= dt;
         if (s.shieldTime <= 0 || !k.shielded) popShield(k, s);
       }
-      if (s.shieldTime > 0 || s.pop > 0 || s.shieldMesh) {
+      if (k.autoTime > 0) { // Autocomplete: chained boosts, hazards can't spin you (the player's steering is in main.js)
+        s.autoBoost = (s.autoBoost || 0) - dt;
+        if (s.autoBoost <= 0) { s.autoBoost = 0.5; k.boost(0.6, 1.2, 'item'); }
+        k.invulnTime = Math.max(k.invulnTime, k.autoTime);
+      }
+      if (k.scrambleTime > 0 || s.injSprite) {
+        const sp = injSprite(s);
+        sp.visible = k.scrambleTime > 0;
+        if (sp.visible) sp.position.set(k.position.x + (Math.sin(time * 41) > 0.8 ? 0.2 : 0), k.position.y + 3.3, k.position.z);
+      }
+      if (s.shieldTime > 0 || s.pop > 0 || s.shieldMesh || k.sudoTime > 0) {
         const m = shieldMesh(s);
-        if (s.shieldTime > 0) {
+        if (k.sudoTime > 0) { // sudo: brighter hue-cycling bubble
+          m.visible = true;
+          m.material.uniforms.uAlpha.value = k.sudoTime < 1 ? 1 + 0.8 * Math.sin(k.sudoTime * 30) : 1.9;
+          m.scale.setScalar(1.08 + 0.06 * Math.sin(time * 11));
+        } else if (s.shieldTime > 0) {
           m.visible = true;
           const blink = s.shieldTime < 1.5 ? 0.55 + 0.45 * Math.sin(s.shieldTime * 30) : 1;
           m.material.uniforms.uAlpha.value = blink;
@@ -637,6 +995,8 @@ export function createItemSystem({ scene, track, karts, bus }) {
     }
   }
 
+  for (const k of karts) { const s = state(k); shieldMesh(s).visible = false; injSprite(s).visible = false; } // in the scene now, so precompile covers them
+
   return {
     hazards,
     update(dt) {
@@ -647,19 +1007,27 @@ export function createItemSystem({ scene, track, karts, bus }) {
       updateProjectiles(dt);
       updateSlicks(dt);
       updateLightning(dt);
+      updateSwarms(dt);
+      updateFakes(dt);
+      updateWalls(dt);
+      updateRings(dt);
       hazards.length = 0;
       for (const p of projectiles) hazards.push(p.hazard);
       for (const s of slicks) if (s.active) hazards.push(s.hazard);
+      for (const f of fakes) if (f.active && !f.popping) hazards.push(f.hazard);
+      for (const w of walls) if (w.active) hazards.push(w.hz[0], w.hz[1], w.hz[2]);
     },
     dispose() {
       offTokens();
-      for (let i = projectiles.length - 1; i >= 0; i--) removeProjectile(i);
+      for (const p of [...pools.bolt, ...pools.seeker]) p.trail.dispose();
+      projectiles.length = 0;
       for (const o of owned) scene.remove(o);
       owned.length = 0;
       for (const d of disposables) d.dispose();
       shells.dispose(); cores.dispose(); tokenMesh.dispose(); puddles.dispose(); bubbles.dispose();
+      swarmMesh.dispose(); fakeShells.dispose(); fakeCores.dispose(); wallMesh.dispose();
       hazards.length = 0;
-      for (const k of karts) { k.shielded = false; k.itemRolling = false; }
+      for (const k of karts) { k.shielded = false; k.itemRolling = false; k.scrambleTime = k.sudoTime = k.autoTime = 0; }
       kstate.clear();
     },
   };

@@ -4,6 +4,7 @@ dist/
 __pycache__/
 # development notes, not part of the game
 HANDOFF.md
+PLAN-*.md
 CONTRACT.md
 *.before-move
 .claude/

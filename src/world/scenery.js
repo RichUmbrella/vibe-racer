@@ -5,13 +5,12 @@
 // Every prop type is one InstancedMesh / merged mesh so the scenery costs ~30 draw calls.
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
-import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
 import { mulberry32, noise2 } from './noise.js';
 import { srgb, skyPalette } from './sky.js';
 import { SUNNY_COVE } from './themes.js';
 import { sponsorAtlas, SPONSORS, SPONSOR_ROWS } from './textures.js';
 import { CHARACTERS } from '../data.js';
-import { buildMascot } from '../kart.js';
+import { mascotGeometry, simplifyMascot } from './mascotBake.js';
 
 // Adds a per-vertex colour attribute (optionally from a function of the vertex) and strips uv for merging.
 function paint(geo, color, fn) {
@@ -38,29 +37,6 @@ function smoothPaint(geo, fn) {
   g.setAttribute('color', new THREE.BufferAttribute(arr, 3));
   g.deleteAttribute('uv');
   return g;
-}
-
-// A racer's mascot (no kart) baked into one indexed, vertex-coloured geometry standing on y = 0.
-function mascotGeometry(ch) {
-  const root = buildMascot(ch), parts = [], c = new THREE.Color();
-  root.updateMatrixWorld(true);
-  root.traverse((o) => {
-    if (!o.isMesh) return;
-    const g = (o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone()).applyMatrix4(o.matrixWorld);
-    for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'normal' && k !== 'color') g.deleteAttribute(k);
-    const n = g.attributes.position.count, col = g.attributes.color ?? new THREE.BufferAttribute(new Float32Array(n * 3).fill(1), 3);
-    const mat = o.material, glow = mat.isMeshBasicMaterial ? 2.5 : 1; // unlit glow parts (Codex ">_", Grok eyes) stay bright when lit
-    for (let i = 0; i < n; i++) {
-      c.fromBufferAttribute(col, i).multiply(mat.color).multiplyScalar(glow);
-      if (mat.emissive) c.add(mat.emissive);
-      col.setXYZ(i, c.r, c.g, c.b);
-    }
-    g.setAttribute('color', col);
-    parts.push(g);
-  });
-  const g = mergeVertices(mergeGeometries(parts));
-  g.computeBoundingBox();
-  return g.translate(0, -g.boundingBox.min.y, 0);
 }
 
 const std = (opts = {}) => new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.75, metalness: 0, ...opts });
@@ -758,13 +734,10 @@ export function createScenery(scene, track, terrain, bridge, renderer, theme = S
     return { kind, i: kind.n++, x: p.x, y: p.y - 0.4 + c.y, z: p.z, ry: Math.atan2(-sd * r.x, -sd * r.z), ph: rand() * 6.28, sp: 5 + rand() * 4, s };
   });
   const fanMat = std({ roughness: 0.45 });
-  const simplifier = new SimplifyModifier();
   for (const k of fanKinds) {
-    const g = mascotGeometry(k.ch);
-    k.mesh = add(`crowd-${k.ch.id}`, instanced(g, fanMat, k.n), k.n);
+    k.mesh = add(`crowd-${k.ch.id}`, instanced(mascotGeometry(k.ch), fanMat, k.n), k.n);
     // ~760 fans at up to 30k tris each was ~8M triangles: swap in a ~1/8-poly version once it is ready (full mesh stays if it fails)
-    simplifier.modify(g, Math.floor(g.attributes.position.count * 0.88)).then((sg) => { k.mesh.geometry = sg; g.dispose(); })
-      .catch((e) => console.warn('crowd simplify failed, keeping full mesh', e));
+    simplifyMascot(k.mesh, 0.88, 'crowd');
   }
   animated.push((t) => {
     crowdBase.forEach((c) => {

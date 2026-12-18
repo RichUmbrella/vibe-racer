@@ -1,5 +1,6 @@
 // AI driver: pure-pursuit on a racing line, curvature-based speed control, drifting for mini-turbos,
-// overtaking, hazard avoidance, item use with reaction delays, rubber-banding and stuck recovery.
+// overtaking, hazard avoidance (ctx.hazards: course + item hazards), item use with reaction delays, rubber-banding and stuck recovery.
+import { closestResult } from './world/centerline.js';
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const rand = (a, b) => a + Math.random() * (b - a);
 const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -30,6 +31,10 @@ export function createAI(kart, track, { skill = 0.85 } = {}) {
   let drifting = false, driftT = 0, driftDir = 0, driftCooldown = 0;
   let stuckT = 0, wrongT = 0, recoverT = 0, recoverWrongWay = false, recoverCooldown = 0, revSign = 1, revWrongT = 0, prevErr = 0;
   let heldItem = null, itemT = 0, itemDelay = 0, pressT = -1;
+  let ctxKarts = []; const _rel = { a: 0, s: 0 }; // item-use helpers (no allocation)
+  const _g = closestResult(), blocked = [];
+  let lim = 0;
+  const free = (x) => { for (let i = 0; i < blocked.length; i += 2) if (x > blocked[i] && x < blocked[i + 1]) return false; return Math.abs(x) <= lim; };
 
   // Length (units) of the curve in direction `dir` starting at sample i, scanning up to maxLen.
   function curveRun(i, dir, maxLen) {
@@ -41,7 +46,7 @@ export function createAI(kart, track, { skill = 0.85 } = {}) {
 
   function update(dt, ctx) {
     const input = kart.input;
-    const g = track.getClosest(kart.position, kart.trackIndex >= 0 ? kart.trackIndex : undefined);
+    const g = track.getClosest(kart.position, kart.trackIndex >= 0 ? kart.trackIndex : undefined, _g);
     const speed = kart.speed;
     const v = Math.max(0, speed);
     const h = kart.heading;
@@ -133,21 +138,30 @@ export function createAI(kart, track, { skill = 0.85 } = {}) {
       shiftTarget = passLat - baseLat;
     }
 
-    // hazards within the look-ahead
-    const hazards = ctx.items?.hazards ?? [];
+    // hazards within the look-ahead: pick the one lateral line nearest the plan that clears all of them,
+    // so neighbouring hazards can't make the kart swing between per-hazard dodges
+    const hazards = ctx.hazards ?? ctx.items?.hazards ?? [];
+    blocked.length = 0;
     for (const hz of hazards) {
+      if (Math.abs(hz.position.y - kart.position.y) > 4) continue; // another floor
       const dx = hz.position.x - kart.position.x, dz = hz.position.z - kart.position.z;
       const a = dx * fx + dz * fz;
       if (a <= 0 || a > lookahead + 12) continue;
       const hLat = g.lateral + dx * g.right.x + dz * g.right.z;
-      const planned = baseLat + shiftTarget;
       const clear = (hz.radius || 1) + 2.2;
-      if (Math.abs(hLat - planned) < clear) {
-        const dir = planned >= hLat ? 1 : -1;
-        let cand = hLat + dir * (clear + 0.6);
-        if (Math.abs(cand) > half - 1.5) cand = hLat - dir * (clear + 0.6);
-        shiftTarget = cand - baseLat;
+      blocked.push(hLat - clear, hLat + clear);
+    }
+    if (blocked.length) {
+      const planned = baseLat + shiftTarget;
+      lim = half - 1.5;
+      let best = free(planned) ? planned : null;
+      if (best === null) {
+        for (let i = 0; i < blocked.length; i++) {
+          const cand = blocked[i] + (i % 2 ? 0.6 : -0.6);
+          if (free(cand) && (best === null || Math.abs(cand - planned) < Math.abs(best - planned))) best = cand;
+        }
       }
+      if (best !== null) shiftTarget = best - baseLat;
     }
     shift += (shiftTarget - shift) * Math.min(1, dt * (1.5 + 2.5 * skill));
     const lat = clamp(baseLat + shift, -(half - 2.5), half - 2.5);
@@ -209,34 +223,52 @@ export function createAI(kart, track, { skill = 0.85 } = {}) {
     input.useItem = pressT > 0;
   }
 
+  function relTo(o, fx, fz, rx, rz) { const dx = o.position.x - kart.position.x, dz = o.position.z - kart.position.z; _rel.a = dx * fx + dz * fz; _rel.s = dx * rx + dz * rz; return _rel; }
+  function aheadInCone(fx, fz, rx, rz, side) {
+    for (const o of ctxKarts) { if (o === kart) continue; const r = relTo(o, fx, fz, rx, rz); if (r.a > 6 && r.a < 55 && Math.abs(r.s) < side) return true; }
+    return false;
+  }
+  function behindClose(fx, fz, rx, rz) {
+    for (const o of ctxKarts) { if (o === kart) continue; const r = relTo(o, fx, fz, rx, rz); if (r.a < -2 && r.a > -18 && Math.abs(r.s) < 4) return true; }
+    return false;
+  }
   function wantItem(item, ctx, g, straight, fx, fz, rx, rz) {
+    ctxKarts = ctx.karts;
     switch (item) {
       case 'shield':
       case 'storm':
+      case 'blocker':
+      case 'sudo':
+      case 'cachehit':
         return true;
+      case 'forkbomb':
+        return aheadInCone(fx, fz, rx, rz, 6) || itemT > 8;
+      case 'hallucination':
+      case 'firewall':
+        return behindClose(fx, fz, rx, rz) || itemT > 10;
+      case 'injection': {
+        const t = ctx.karts.find((o) => o !== kart && o.place === (kart.place > 1 ? kart.place - 1 : 2));
+        return (t && t.position.distanceToSquared(kart.position) < 60 * 60) || itemT > 8;
+      }
+      case 'autocomplete':
+        return (straight && !drifting) || itemT > 3;
+      case 'gc':
+        for (const h of ctx.items?.hazards || []) {
+          const dx = h.position.x - kart.position.x, dz = h.position.z - kart.position.z, a = dx * fx + dz * fz;
+          if (a > -4 && a < 30 && Math.abs(dx * rx + dz * rz) < 8) return true;
+        }
+        return itemT > 6;
       case 'turbo':
         return Math.abs(g.lateral) > half || (straight && !drifting) || itemT > 10;
       case 'bolt':
-        for (const o of ctx.karts) {
-          if (o === kart) continue;
-          const dx = o.position.x - kart.position.x, dz = o.position.z - kart.position.z;
-          const a = dx * fx + dz * fz;
-          if (a > 6 && a < 55 && Math.abs(dx * rx + dz * rz) < 2.5) return true;
-        }
-        return itemT > 10;
+        return aheadInCone(fx, fz, rx, rz, 2.5) || itemT > 10;
       case 'seeker': {
         if (kart.place === 1) return itemT > 6;
         const target = ctx.karts.find((o) => o.place === kart.place - 1);
         return (target && target.progress - kart.progress < 120) || itemT > 12;
       }
       case 'slick':
-        for (const o of ctx.karts) {
-          if (o === kart) continue;
-          const dx = o.position.x - kart.position.x, dz = o.position.z - kart.position.z;
-          const a = dx * fx + dz * fz;
-          if (a < -2 && a > -18 && Math.abs(dx * rx + dz * rz) < 4) return true;
-        }
-        return itemT > 14;
+        return behindClose(fx, fz, rx, rz) || itemT > 14;
       default:
         return itemT > 2;
     }

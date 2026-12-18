@@ -11,7 +11,7 @@ export const SUNNY_COVE = {
   fog: { near: 380, far: 3000 }, // colour = sky.horizon
   light: {
     sun: 2.7, hemiSky: 0xcee7ff, hemiGround: 0x9ecb82, hemi: 1.05, env: 0.6,
-    shadowMap: 4096, shadowBox: 70,
+    shadowMap: 2048, shadowBox: 70,
   },
   terrain: {
     grassA: 0x7fd24c, grassB: 0x4fae3c, meadow: 0xb6e05a, blossom: 0xf2e27a, mown: 0x8edb5c,

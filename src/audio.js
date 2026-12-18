@@ -26,6 +26,9 @@ export function createAudio(bus) {
   let prevState = null, finishAt = 0, lastPlayer = null;
   let lastDriftLevel = 0, rollTick = 0, rivalTimer = 0, engTimer = 0, lastStorm = 0;
   let engPitch = 0, engCut = 0;
+  // course ambience (Cloud Nine Datacenter): `course` = live levels { steam, swarm, stage } from its breakdown, or null
+  let course = null, dc = null, courseStage = 0, chatterT = 0;
+  bus.on('course-audio', (e) => { course = e?.id === 'datacenter' ? e.levels : null; courseStage = 0; });
 
   const ready = () => ctx && ctx.state === 'running';
 
@@ -69,6 +72,20 @@ export function createAudio(bus) {
     sf.type = 'bandpass'; sf.frequency.value = 2400; sf.Q.value = 7;
     sn.connect(sf).connect(sg).connect(sfxBus);
     screech = { f: sf, g: sg };
+
+    // datacenter: server hum (mains drone + fan noise), steam hiss, siren loop (square swept by a slow LFO)
+    const hum = gain(0), hlp = ctx.createBiquadFilter(); hlp.type = 'lowpass'; hlp.frequency.value = 420; hlp.connect(hum).connect(sfxBus);
+    osc('sine', 60).connect(gain(0.5)).connect(hlp); osc('triangle', 120).connect(gain(0.18)).connect(hlp);
+    noiseSrc().connect(gain(0.25)).connect(hlp);
+    const hiss = gain(0), hhp = ctx.createBiquadFilter(); hhp.type = 'highpass'; hhp.frequency.value = 2600;
+    noiseSrc().connect(hhp).connect(hiss).connect(sfxBus);
+    const siren = gain(0), slp = ctx.createBiquadFilter(); slp.type = 'lowpass'; slp.frequency.value = 1800;
+    const so = osc('square', 700), lfo = osc('sine', 0.55), depth = gain(260);
+    lfo.connect(depth).connect(so.frequency); so.connect(slp).connect(siren).connect(sfxBus);
+    // strain: detuned saws that rise in pitch, open up and beat harder as the hall overloads
+    const strain = gain(0), stlp = ctx.createBiquadFilter(); stlp.type = 'lowpass'; stlp.frequency.value = 200; stlp.Q.value = 6;
+    const sa = osc('sawtooth', 55), sb = osc('sawtooth', 55.4); sa.connect(stlp); sb.connect(stlp); stlp.connect(strain).connect(sfxBus);
+    dc = { hum, hlp, hiss, siren, lfo, strain, stlp, sa, sb };
     return true;
   }
   function osc(type, freq) { const o = ctx.createOscillator(); o.type = type; o.frequency.value = freq; o.start(); return o; }
@@ -187,6 +204,15 @@ export function createAudio(bus) {
     slick: () => { const t = T(); noise(t, 0.3, { type: 'lowpass', freq: 900, sweepTo: 200, vol: 0.45 }); tone(t, 220, 0.25, { type: 'sine', vol: 0.3, slideTo: 70 }); },
     shield: () => { const t = T(); tone(t, 523, 0.5, { type: 'triangle', vol: 0.2, slideTo: 1046 }); tone(t + 0.05, 784, 0.6, { type: 'sine', vol: 0.15, slideTo: 1568 }); },
     storm: () => thunder(1),
+    forkbomb: () => { const t = T(); for (let i = 0; i < 3; i++) tone(t + i * 0.06, 1200 - i * 150, 0.2, { type: 'square', vol: 0.14, slideTo: 240, cutoff: 3000 }); },
+    hallucination: () => { const t = T(); for (let i = 0; i < 5; i++) tone(t + i * 0.04, 600 + ((i * 7) % 5) * 180, 0.05, { type: 'square', vol: 0.09, cutoff: 3500 }); },
+    injection: () => { const t = T(); tone(t, 300, 0.35, { type: 'sawtooth', vol: 0.12, slideTo: 1400, cutoff: 2500 }); noise(t, 0.25, { type: 'bandpass', freq: 2500, q: 6, vol: 0.2 }); },
+    firewall: () => { const t = T(); tone(t, 110, 0.5, { type: 'sawtooth', vol: 0.2, cutoff: 900 }); noise(t, 0.4, { type: 'lowpass', freq: 1200, sweepTo: 300, vol: 0.3 }); },
+    blocker: () => { const t = T(); tone(t, 90, 1.2, { type: 'sawtooth', vol: 0.12, slideTo: 360, cutoff: 1400 }); tone(t, 93, 1.2, { type: 'sawtooth', vol: 0.12, slideTo: 370, cutoff: 1400 }); },
+    sudo: () => chime([72, 76, 79, 84, 88, 91], 0.05, 0.16, 'square'),
+    autocomplete: () => { whoosh(1.1, 0.6); chime([84, 88], 0.06, 0.1, 'sine'); },
+    cachehit: () => chime([88, 95, 100], 0.05, 0.14, 'triangle'),
+    gc: () => { const t = T(); noise(t, 0.7, { freq: 3500, sweepTo: 250, q: 1.2, vol: 0.45, attack: 0.02 }); },
   };
 
   const on = (name, fn) => bus.on(name, (e) => { if (ready()) fn(e || {}); });
@@ -210,6 +236,12 @@ export function createAudio(bus) {
     else if (e.by?.isPlayer) chime([84, 91], 0.06, 0.16, 'square');
   });
   on('explosion', (e) => { const v = lastPlayer ? Math.max(0.15, nearPos(e.position)) : 0.3; boom(v * 0.8); });
+  on('blocker-launch', (e) => { // rising swarm buzz for the target
+    if (!e.target?.isPlayer) return;
+    const t = T(); for (const d of [0, 4, 9]) tone(t, 70 + d, 1.4, { type: 'sawtooth', vol: 0.1, slideTo: 260 + d * 3, cutoff: 1200, attack: 0.3 });
+  });
+  on('blocker-hit', (e) => { const v = Math.max(near(e.kart), 0.15); boom(v); thunder(0.6 * v); });
+  on('injected', (e) => { if (e.kart?.isPlayer) { const t = T(); for (let i = 0; i < 6; i++) tone(t + i * 0.05, 400 + ((i * 5) % 7) * 150, 0.05, { type: 'square', vol: 0.1, cutoff: 3000 }); } });
   on('shield-block', (e) => { if (e.kart?.isPlayer) { const t = T(); tone(t, 1760, 0.3, { type: 'triangle', vol: 0.22, slideTo: 880 }); tone(t, 2637, 0.2, { type: 'sine', vol: 0.1 }); } });
   on('storm', (e) => { const now = ctx.currentTime; if (now - lastStorm > 0.8) { lastStorm = now; thunder(e.kart?.isPlayer ? 1 : 0.5); } });
   on('spin', (e) => { if (e.kart?.isPlayer) { const t = T(); for (let i = 0; i < 4; i++) tone(t + i * 0.12, 900 - i * 140, 0.14, { type: 'square', vol: 0.09, slideTo: 500 - i * 80, cutoff: 2400 }); } });
@@ -242,6 +274,71 @@ export function createAudio(bus) {
     [74, 78, 81, 86].forEach((m) => tone(t2, mtof(m + up), 1.4, { type: 'sawtooth', vol: 0.08, cutoff: 3000, attack: 0.02, dest: musicBus }));
     kick(t2); noise(t2, 1.2, { type: 'highpass', freq: 6000, vol: 0.18, dest: musicBus });
   });
+  on('dc-impact', (e) => { // falling debris / dropped obstacles landing: a crash scaled by distance to the player
+    if (!course || !lastPlayer || !ctx) return;
+    const p = lastPlayer.position, d = Math.hypot(e.position.x - p.x, e.position.y - p.y, e.position.z - p.z);
+    const v = clamp01(1 - d / 80) * clamp01(0.4 + (e.size || 3) / 8);
+    if (v > 0.03) crash(v);
+  });
+  on('hazard-hit', (e) => {
+    if (!course || !e.kart?.isPlayer) return;
+    const t = T(); // crunch: low thud, gritty noise, a few metal clicks
+    tone(t, 110, 0.25, { type: 'sine', vol: 0.5, slideTo: 45 });
+    noise(t, 0.3, { type: 'lowpass', freq: 2200, sweepTo: 300, vol: 0.5 });
+    for (let i = 0; i < 4; i++) noise(t + 0.02 + i * 0.035, 0.03, { type: 'bandpass', freq: 2500 + Math.random() * 3000, q: 4, vol: 0.25 });
+  });
+  // alarm klaxon (stage 1): three rising whoops
+  function klaxon() {
+    const t = T();
+    for (let i = 0; i < 3; i++) {
+      tone(t + i * 0.7, 380, 0.6, { type: 'sawtooth', vol: 0.12, slideTo: 900, cutoff: 2400, attack: 0.04 });
+      tone(t + i * 0.7, 190, 0.6, { type: 'square', vol: 0.06, slideTo: 450, cutoff: 1500, attack: 0.04 });
+    }
+  }
+  const smooth = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+  function crackle(c) {
+    const t = T(), n = 2 + Math.floor(Math.random() * 5 * c);
+    for (let i = 0; i < n; i++) noise(t + i * (0.015 + Math.random() * 0.03), 0.02, { type: 'bandpass', freq: 3000 + Math.random() * 5000, q: 6, vol: 0.12 + 0.18 * c });
+    if (Math.random() < c) tone(t, 120, 0.12, { type: 'sawtooth', vol: 0.05 * c, cutoff: 1800 }); // mains buzz
+  }
+  function groan(c) {
+    const t = T(), f = 70 + Math.random() * 60;
+    tone(t, f, 1.4 + Math.random(), { type: 'sawtooth', vol: 0.06 + 0.06 * c, attack: 0.3, slideTo: f * (0.55 + Math.random() * 0.2), cutoff: 600, q: 8 });
+  }
+  function crash(c) {
+    const t = T();
+    tone(t, 70, 0.9, { type: 'sine', vol: 0.5 * c, slideTo: 28 });
+    noise(t, 1.2, { type: 'lowpass', freq: 1800, sweepTo: 120, vol: 0.45 * c, attack: 0.01 });
+    for (let i = 0; i < 6; i++) noise(t + 0.05 + Math.random() * 0.6, 0.06, { type: 'bandpass', freq: 1500 + Math.random() * 4000, q: 3, vol: 0.15 * c }); // debris
+  }
+  function updateCourse(live) {
+    const on = live && course;
+    if (!dc) return;
+    const stg = course ? course.stage | 0 : 0; // tracked while paused too, so unpausing doesn't replay the klaxon
+    if (on && stg >= 1 && courseStage < 1) klaxon();
+    courseStage = stg;
+    // destruction ramp: c = 0 calm hum .. 1 full collapse (breakdown levels.chaos, smooth over the whole race)
+    const c = on ? clamp01(course.chaos || 0) : 0, k = 1 / 30;
+    ramp(dc.hum.gain, on ? 0.07 - 0.03 * c : 0, 0.3);
+    ramp(dc.hlp.frequency, 420 + 900 * c, 0.5); // the steady drone gets harsher
+    ramp(dc.strain.gain, on ? 0.09 * smooth(0.15, 0.9, c) : 0, 0.5);
+    ramp(dc.stlp.frequency, 200 + 1600 * c, 0.5);
+    ramp(dc.sa.frequency, 55 * (1 + c), 0.8); ramp(dc.sb.frequency, 55.4 * (1 + c) + 3 * c, 0.8);
+    ramp(dc.siren.gain, on ? 0.045 * smooth(0.4, 0.85, c) : 0, 0.4);
+    ramp(dc.lfo.frequency, 0.55 + 1.3 * c, 0.5); // siren sweeps faster as things get worse
+    if (on && c > 0.12 && Math.random() < 6 * c * c * k) crackle(c);     // electrical sparks
+    if (on && c > 0.3 && Math.random() < 0.5 * c * k) groan(c);           // metal straining
+    if (on && c > 0.55 && Math.random() < 0.6 * (c - 0.4) * k) crash(c);  // racks and roof coming down
+    ramp(dc.hiss.gain, on ? 0.16 * clamp01(course.steam) : 0, 0.08);
+    const sw = on ? clamp01(course.swarm) : 0;
+    chatterT -= 1 / 30;
+    if (sw > 0.05 && chatterT <= 0) { // squeaky sub-agent chatter blips, denser near a swarm
+      chatterT = (0.04 + Math.random() * 0.12) / sw;
+      const t = T(), f = 1100 + Math.random() * 1500;
+      tone(t, f, 0.06, { type: 'square', vol: 0.035 * sw, slideTo: f * (Math.random() < 0.5 ? 1.5 : 0.7), cutoff: 4000 });
+      if (Math.random() < 0.4) tone(t + 0.07, f * 1.2, 0.05, { type: 'square', vol: 0.03 * sw, slideTo: f * 0.9, cutoff: 4000 });
+    }
+  }
   on('place-change', (e) => {
     if (!e.kart?.isPlayer || !e.prev) return;
     tone(T(), e.place < e.prev ? 1320 : 520, 0.08, { type: 'triangle', vol: 0.07, slideTo: e.place < e.prev ? 1760 : 380 });
@@ -283,6 +380,7 @@ export function createAudio(bus) {
       if (engTimer > 0) return;
       engTimer = 1 / 30;
       const live = player && !isPaused && state !== 'menu';
+      updateCourse(live);
       if (!live) {
         ramp(engine.gain.gain, 0, 0.08); ramp(screech.g.gain, 0, 0.05);
         for (const r of rivals) ramp(r.g.gain, 0, 0.1);

@@ -29,6 +29,15 @@ export const ITEMS = {
   slick:  { name: 'Merge Conflict', icon: '⚠️', desc: 'Dropped behind you; spins out whoever hits it' },
   shield: { name: 'Try / Catch',    icon: '🛡️', desc: 'Catches one hit for 8 seconds' },
   storm:  { name: 'Rate Limit',     icon: '⏳', desc: 'Throttles every racer ahead of you' },
+  forkbomb:      { name: 'Fork Bomb',         icon: '💣', desc: 'Three Stack Traces in a forward fan' },
+  hallucination: { name: 'Hallucination',     icon: '📦', desc: 'Drops a fake item box behind you' },
+  injection:     { name: 'Prompt Injection',  icon: '💉', desc: 'Scrambles the steering of the racer ahead' },
+  firewall:      { name: 'Firewall',          icon: '🧱', desc: 'Drops a glowing wall across one lane' },
+  blocker:       { name: 'Usage Blocker',     icon: '🚫', desc: 'A swarm of bad tokens wipes out the leader' },
+  sudo:          { name: 'sudo',              icon: '⭐', desc: '6 s invincible, faster, bump to spin rivals' },
+  autocomplete:  { name: 'Autocomplete',      icon: '🤖', desc: 'Autopilot on the racing line with a boost' },
+  cachehit:      { name: 'Cache Hit',         icon: '💾', desc: '+3 tokens and a small boost' },
+  gc:            { name: 'Garbage Collector', icon: '🧹', desc: 'Clears nearby item hazards, 2 s invulnerable' },
 };
 
 export const TOTAL_LAPS = 3;
@@ -40,11 +49,11 @@ export const TOKEN_SPEED_BONUS = 0.01;
 // Tracks: `id` is passed to createTrack(scene, renderer, id).
 export const TRACKS = [
   { id: 'localhost', name: 'Localhost Lagoon', desc: 'Sunny coast where every build works on my machine.' },
+  { id: 'datacenter', name: 'Cloud Nine Datacenter', desc: 'A tidy server hall. For about one lap.' },
 ];
 
-// One track for now: the cup is four heats on it.
 export const CUPS = [
-  { id: 'hello-world', name: 'Hello World Cup', tracks: ['localhost', 'localhost', 'localhost', 'localhost'] },
+  { id: 'hello-world', name: 'Hello World Cup', tracks: ['localhost', 'datacenter'] },
 ];
 
 // Grand Prix points by finishing place (1st..8th).

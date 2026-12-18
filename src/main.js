@@ -17,6 +17,8 @@ import { createRace } from './race.js';
 import { createItemSystem } from './items.js';
 import { createEffects } from './effects.js';
 import { createHUD } from './hud.js';
+import { createStages } from './stages.js';
+import { createHazardSystem } from './hazards.js';
 import { createAudio } from './audio.js';
 
 // antialias off on the canvas: the composer's MSAA render target does the anti-aliasing
@@ -63,11 +65,12 @@ composer.addPass(new ShaderPass({
 
 // Render quality: [pixel ratio, MSAA samples], best first. Internal resolution is also capped at ~1440p worth of
 // pixels (fullscreen on a big monitor at 1.5x would otherwise render 4K with 8x MSAA). Steps down when frames run long.
-const QUALITY = [[1.5, 8], [1.25, 4], [1, 4], [0.85, 2], [0.7, 0]];
+const QUALITY = [[1.25, 4], [1, 4], [1, 2], [0.85, 0], [0.7, 0]]; // starts at 4x: 8x HDR MSAA at 1.5x ate most of a laptop GPU frame
 const MAX_PIXELS = 2560 * 1440;
-let qLevel = 0, qAvg = 0, qSlow = 0, qPrevTs = 0;
+let qLevel = 0;
 function applyQuality() {
   const [pr, samples] = QUALITY[qLevel];
+  bloom.enabled = samples > 0; // the two lowest levels also drop bloom
   const ratio = Math.min(devicePixelRatio, pr, Math.sqrt(MAX_PIXELS / (innerWidth * innerHeight)));
   const n = Math.min(samples, renderer.capabilities.maxSamples);
   for (const rt of [composer.renderTarget1, composer.renderTarget2]) if (rt.samples !== n) { rt.samples = n; rt.dispose(); }
@@ -76,13 +79,56 @@ function applyQuality() {
   composer.setPixelRatio(ratio);
   composer.setSize(innerWidth, innerHeight);
 }
-// shortcut: only ever steps down (no step-up, so no oscillation); a slow moment early in a session costs quality until reload.
-function governQuality(ts, dt) {
+// Governor: steps on the game's own work (GPU timer query around composer.render + CPU time of frame()), not the
+// frame interval, so a throttled/background tab, alt-tab or compositor jank can't force a downgrade.
+const gl = renderer.getContext();
+const tq = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+const qPending = [], qFree = [], qLeftAt = QUALITY.map(() => -Infinity);
+let qGpu = 0, qCpu = 0, qInt = 0, qSlow = 0, qFast = 0, qPrevTs = 0, qIgnoreUntil = 0, qWasRacing = false;
+function gpuBegin() {
+  if (!tq || qPending.length > 6) return null;
+  const q = qFree.pop() || gl.createQuery();
+  gl.beginQuery(tq.TIME_ELAPSED_EXT, q);
+  return q;
+}
+function gpuEnd(q) { if (q) { gl.endQuery(tq.TIME_ELAPSED_EXT); qPending.push(q); } }
+function gpuRead() { // newest finished result in ms (results land a few frames late), or -1
+  let ms = -1;
+  const disjoint = qPending.length > 0 && gl.getParameter(tq.GPU_DISJOINT_EXT);
+  while (qPending.length && gl.getQueryParameter(qPending[0], gl.QUERY_RESULT_AVAILABLE)) {
+    const q = qPending.shift();
+    if (!disjoint) ms = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6;
+    qFree.push(q);
+  }
+  return ms;
+}
+const ema = (avg, v) => (avg ? avg + (v - avg) * 0.05 : v);
+function setQuality(level, ts) {
+  if (level > qLevel) qLeftAt[qLevel] = ts; // stepping down: don't come back up to this level for 20 s
+  qLevel = level; applyQuality();
+  qSlow = qFast = qGpu = qCpu = qInt = 0; qIgnoreUntil = ts + 2000;
+}
+function governQuality(ts, dt, cpuMs) {
   const d = ts - qPrevTs; qPrevTs = ts;
-  if (!session || session.state !== 'racing' || paused || document.hidden || !(d > 0 && d < 200)) { qSlow = Math.min(qSlow, 0); return; }
-  qAvg = qAvg ? qAvg + (d - qAvg) * 0.05 : d;
-  qSlow = qAvg > 18.5 ? qSlow + dt : Math.min(qSlow, 0); // under ~54 fps
-  if (qSlow > 2 && qLevel < QUALITY.length - 1) { qLevel++; applyQuality(); qSlow = -3; qAvg = 0; } // give the new level 3 s
+  const gpuMs = tq ? gpuRead() : -1;
+  const racing = !!session && session.state === 'racing' && !paused && !document.hidden;
+  if (racing && !qWasRacing) qIgnoreUntil = ts + 2000; // shader compiles / track load spikes
+  qWasRacing = racing;
+  if (!racing || ts < qIgnoreUntil || !(d > 0 && d < 200)) { qSlow = qFast = 0; return; }
+  let slow, fast, upAfter;
+  if (tq) {
+    qCpu = ema(qCpu, cpuMs);
+    if (gpuMs >= 0) qGpu = ema(qGpu, gpuMs);
+    const load = Math.max(qGpu, qCpu);
+    slow = load > 14; fast = load < 6; upAfter = 5;
+  } else { // shortcut: no timer query (Firefox) falls back to frame interval, so it can still drift on a jittery display
+    qInt = ema(qInt, d);
+    slow = qInt > 18.5 && document.hasFocus(); fast = qInt < 17.5; upAfter = 10;
+  }
+  qSlow = slow ? qSlow + dt : 0;
+  qFast = fast ? qFast + dt : 0;
+  if (qSlow > 1 && qLevel < QUALITY.length - 1) setQuality(qLevel + 1, ts);
+  else if (qFast > upAfter && qLevel > 0 && ts - qLeftAt[qLevel - 1] > 20000) setQuality(qLevel - 1, ts);
 }
 applyQuality();
 
@@ -92,7 +138,17 @@ addEventListener('resize', () => {
   applyQuality();
 });
 
-const track = createTrack(scene, renderer);
+let track = null, trackId = null;
+// Builds course `id` (disposing the current one) unless it is already loaded.
+function loadTrack(id) {
+  if (track && id === trackId) return track;
+  track?.dispose();
+  track = createTrack(scene, renderer, id);
+  trackId = id;
+  return track;
+}
+loadTrack(TRACKS[0].id);
+const stages = createStages(bus);
 const input = createInput();
 const hud = createHUD(document.getElementById('ui'));
 const audio = createAudio(bus);
@@ -112,6 +168,7 @@ function disposeSession() {
   for (const k of session.karts) { scene.remove(k.mesh); k.dispose?.(); }
   session.items.dispose();
   session.race.dispose?.();
+  stages.reset(TOTAL_LAPS);
   fx.reset();
   session = null;
 }
@@ -146,8 +203,8 @@ function beginRace(setup) {
 
 function startRace(setup) {
   lastSetup = setup;
-  // Single track for now: every heat restarts on the same track, so setup.trackId is not used to rebuild it.
   disposeSession();
+  loadTrack(setup.trackId ?? TRACKS[0].id);
   paused = false;
   audio.resume();
   const diff = DIFFICULTIES[setup.difficultyIndex] ?? DIFFICULTIES[1];
@@ -175,7 +232,11 @@ function startRace(setup) {
     createAI(k, track, { skill: Math.min(1, diff.aiSkill * (0.9 + 0.1 * Math.random()) + (i < 2 ? 0.05 : 0)) }));
   const race = createRace({ track, karts, totalLaps: TOTAL_LAPS, bus });
   const items = createItemSystem({ scene, track, karts, bus });
-  session = { mode: setup.mode, karts, player, ais, race, items, state: 'countdown', stateTime: 0, countdownStep: 4, playerAI: null, resultsShown: false };
+  const hazards = createHazardSystem({ track, karts, bus, items });
+  // Compile every material now (three's compile includes hidden ones: item pools, later-lap hazards), during the
+  // countdown, so no shader compiles stall a frame mid-race. Parallel where KHR_parallel_shader_compile exists.
+  renderer.compileAsync(scene, camera).catch(() => {});
+  session = { mode: setup.mode, karts, player, ais, race, items, hazards, state: 'countdown', stateTime: 0, countdownStep: 4, playerAI: null, resultsShown: false };
   chase.snap(player);
   hud.hideMenu();
   hud.showPause(false);
@@ -215,19 +276,24 @@ function updateSession(dt, inp) {
   // controls
   if (s.player.finished) {
     if (!s.playerAI) s.playerAI = createAI(s.player, track, { skill: 0.8 });
-    s.playerAI.update(dt, { karts: s.karts, race: s.race, items: s.items, player: s.player });
+    s.playerAI.update(dt, { karts: s.karts, race: s.race, items: s.items, hazards: s.hazards.all, player: s.player });
+  } else if (s.player.autoTime > 0) { // Autocomplete item: the racing-line AI drives, the player keeps the item button
+    if (!s.autoAI) s.autoAI = createAI(s.player, track, { skill: 1 });
+    s.autoAI.update(dt, { karts: s.karts, race: s.race, items: s.items, hazards: s.hazards.all, player: s.player });
+    s.player.input.useItem = inp.useItem;
   } else {
     s.player.input.throttle = inp.throttle;
     s.player.input.steer = inp.steer;
     s.player.input.drift = inp.drift;
     s.player.input.useItem = inp.useItem;
   }
-  const ctx = { karts: s.karts, race: s.race, items: s.items, player: s.player };
+  const ctx = { karts: s.karts, race: s.race, items: s.items, hazards: s.hazards.all, player: s.player };
   for (const ai of s.ais) ai.update(dt, ctx);
 
   for (const k of s.karts) k.update(dt, track);
   resolveKartCollisions(s.karts, bus);
   s.items.update(dt);
+  s.hazards.update(dt);
   s.race.update(dt);
 
   if (s.state === 'racing' && s.player.finished) {
@@ -281,7 +347,7 @@ function frame(ts) {
   timer.update(ts);
   const dt = Math.max(0, Math.min(timer.getDelta(), 1 / 20)); // rAF timestamp can precede the Timer start on frame 1
   time += dt;
-  governQuality(ts, dt);
+  const cpu0 = performance.now();
   const inp = input.poll();
 
   if (session && inp.pause && session.state !== 'finished') {
@@ -294,7 +360,8 @@ function frame(ts) {
   else if (!session) updateMenuCamera();
 
   if (!paused) {
-    track.update(dt, time, session ? session.player.position : camera.position);
+    const stage = session ? stages.update(dt, session.player, TOTAL_LAPS, track.length) : stages.stage;
+    track.update(dt, time, session ? session.player.position : camera.position, stage);
     fx.update(dt, session ? session.karts : []);
   }
   audio.update(dt, { player: session?.player ?? null, karts: session?.karts ?? [], state: session ? (paused ? 'paused' : session.state) : 'menu' });
@@ -302,7 +369,10 @@ function frame(ts) {
   if (padActive()) padMode = true;
   document.body.classList.toggle('playing', !!session && !paused && session.state !== 'finished');
   document.body.classList.toggle('pad-mode', padMode);
+  const gq = gpuBegin();
   composer.render();
+  gpuEnd(gq);
+  governQuality(ts, dt, performance.now() - cpu0);
   requestAnimationFrame(frame);
 }
 
@@ -330,4 +400,4 @@ quitToMenu();
 requestAnimationFrame(frame);
 
 // debug handle for testing in the console
-window.__game = { get session() { return session; }, get cup() { return cup; }, startRace, onMenuStart, quitToMenu, get quality() { return qLevel; }, track, bus, scene, camera, renderer };
+window.__game = { get session() { return session; }, get cup() { return cup; }, startRace, onMenuStart, quitToMenu, get quality() { return qLevel; }, get perf() { return { gpuMs: qGpu, cpuMs: qCpu, timerQuery: !!tq }; }, get track() { return track; }, loadTrack, get stage() { return stages.stage; }, bus, scene, camera, renderer };

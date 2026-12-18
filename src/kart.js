@@ -4,6 +4,7 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { bus } from './bus.js';
 import { TOKEN_SPEED_BONUS } from './data.js';
+import { closestResult } from './world/centerline.js';
 
 // ---- Tuning -------------------------------------------------------------
 const BASE_TOP = 38;            // units/s at speedMul 1, speed stat 3
@@ -21,6 +22,10 @@ const TURBO_TIME = [0, 0.6, 1.1, 1.6];
 const TURBO_POWER = [0, 0.8, 0.9, 1.0];
 const HOP_VEL = 2.4, HOP_GRAVITY = 32;  // ~0.09 m, ~0.15 s: a quick tap off the ground
 const SLOPE_GRAVITY = 6.5;
+const GRAVITY = 30;             // real jumps: ballistic arc once the road drops away faster than this pulls the kart down
+const STICK = 30;               // extra downforce for the takeoff test only: bumps and polyline kinks don't float the kart
+const JUMP_GAP = 0.3;           // height above the road that turns a float into a real jump (jump/land events, air grip)
+const RESPAWN_BELOW = 6, RESPAWN_SIDE = 25, MAX_AIR_TIME = 4, RESPAWN_INVULN = 1.5;
 const WALL_MARGIN = 0.8;        // half kart width: kart centre stays this far inside the wall
 const ROCKET_WINDOW = 0.4;
 const STEP = 1 / 120;
@@ -28,6 +33,7 @@ const TAU = Math.PI * 2;
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, t) => a + (b - a) * t;
+const _closest = closestResult(); // reused by _follow (results are used immediately)
 const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 
 // ---- Shared caches (karts share these; never disposed per kart) ----
@@ -541,9 +547,12 @@ export class Kart {
     this.frozen = false;
     this.isDrifting = false; this.driftDir = 1; this.driftLevel = 0; this.driftTime = 0;
     this.boostTime = 0; this.boostStrength = 0;
-    this.spinTime = 0; this._spinDur = 1;
+    this.spinTime = 0; this._spinDur = 1; this.slickTime = 0;
     this.stallTime = 0;
-    this.airborne = false; this._hopY = 0; this._hopV = 0; this._hopWindow = 0; this._landT = 10;
+    this.airborne = false; this._hopY = 0; this._hopV = 0; this._hopWindow = 0; this._landT = 10; this._landAmp = 0.06; this._hopping = false;
+    this.vy = 0; this._grade = 0; this._grounded = true; this._flying = false; this._airT = 0; this._safeIndex = -1;
+    this.invulnTime = 0; this.mesh.visible = true; this._visSlope = 0;
+    this.scrambleTime = 0; this.sudoTime = 0; this.autoTime = 0; // item effects: Prompt Injection, sudo, Autocomplete
     this.onRoad = true;
     this.shielded = false; this.item = null; this.itemRolling = false;
     this.tokens = 0;
@@ -570,7 +579,7 @@ export class Kart {
   }
 
   spinOut(duration = 1.4) {
-    if (this.spinTime > 0) return;
+    if (this.spinTime > 0 || this.invulnTime > 0 || this.sudoTime > 0) return;
     this.spinTime = duration;
     this._spinDur = duration;
     this._endDrift(false);
@@ -578,6 +587,30 @@ export class Kart {
     bus.emit('spin', { kart: this });
     const lost = Math.min(3, this.tokens);
     if (lost) { this.tokens -= lost; bus.emit('tokens-lost', { kart: this, count: lost }); }
+  }
+
+  // Recovery: back onto the last road sample the kart drove on (or the nearest one), facing along the track,
+  // stopped, with a short invulnerable blink.
+  // Ramp kick (course hazards): leave the road with this upward speed; the normal air and landing code takes over.
+  launch(vy) {
+    if (this._flying || this.frozen) return;
+    this._grounded = false; this._airT = 0; this.vy = Math.max(this.vy, vy); this.position.y += 0.05;
+  }
+
+  respawn(track) {
+    const S = track.samples;
+    const i = this._safeIndex >= 0 && this._safeIndex < S.length ? this._safeIndex : track.getClosest(this.position).index;
+    const s = S[i];
+    this.position.copy(s.pos).addScaledVector(s.right, clamp(this.lateral || 0, -6, 6));
+    this.heading = Math.atan2(s.tangent.x, s.tangent.z);
+    this.velocity.set(0, 0, 0); this.speed = 0; this.vy = 0;
+    this._endDrift(false);
+    this.spinTime = 0; this.boostTime = 0;
+    this._hopping = false; this._hopY = 0; this._hopV = 0;
+    this._grounded = true; this._flying = false; this.airborne = false; this._airT = 0; this._grade = 0;
+    this.trackIndex = i;
+    this.invulnTime = RESPAWN_INVULN;
+    bus.emit('respawn', { kart: this });
   }
 
   dispose() {
@@ -622,18 +655,24 @@ export class Kart {
 
     this.boostTime = Math.max(0, this.boostTime - dt);
     this.spinTime = Math.max(0, this.spinTime - dt);
+    this.slickTime = Math.max(0, this.slickTime - dt);
     this.stallTime = Math.max(0, this.stallTime - dt);
+    this.invulnTime = Math.max(0, this.invulnTime - dt);
+    this.scrambleTime = Math.max(0, this.scrambleTime - dt);
+    this.sudoTime = Math.max(0, this.sudoTime - dt);
+    this.autoTime = Math.max(0, this.autoTime - dt);
     this._padCd -= dt; this._wallCd -= dt; this._hopWindow -= dt; this._landT += dt;
     const spun = this.spinTime > 0;
 
     // hop + drift state machine
     const driftPressed = !!inp.drift && !spun;
     if (driftPressed && !this._driftHeld && !this.airborne) {
-      this.airborne = true; this._hopV = HOP_VEL; this._hopY = 0; this._hopWindow = 0.6;
+      this.airborne = true; this._hopping = true; this._hopV = HOP_VEL; this._hopY = 0; this._hopWindow = 0.6;
       bus.emit('hop', { kart: this });
     }
     this._driftHeld = driftPressed;
-    const steerIn = clamp(inp.steer || 0, -1, 1);
+    let steerIn = clamp(inp.steer || 0, -1, 1);
+    if (this.scrambleTime > 0) steerIn = clamp(steerIn * 0.5 + 0.8 * Math.sin(this._time * 6.3 + this._phase), -1, 1); // Prompt Injection
     if (this.isDrifting) {
       if (!driftPressed || this.speed < MIN_DRIFT_SPEED * 0.65) this._endDrift(!driftPressed);
       else {
@@ -660,10 +699,14 @@ export class Kart {
     this.steer += ((spun ? 0 : steerIn) - this.steer) * (1 - Math.exp(-14 * h));
 
     // hop vertical motion (visual offset)
-    if (this.airborne) {
+    if (this._hopping) {
       this._hopV -= HOP_GRAVITY * h;
       this._hopY += this._hopV * h;
-      if (this._hopY <= 0) { this._hopY = 0; this.airborne = false; this._landT = 0; bus.emit('land', { kart: this }); }
+      if (this._hopY <= 0) {
+        this._hopY = 0; this._hopping = false;
+        if (!this._flying) { this._landT = 0; this._landAmp = 0.06; bus.emit('land', { kart: this, strength: 0 }); }
+      }
+      this.airborne = this._hopping || this._flying;
     }
 
     // steering (yaw > 0 = turning right = heading decreases)
@@ -694,6 +737,7 @@ export class Kart {
     const boosting = this.boostTime > 0 && !spun;
     let top = this.maxSpeed * this.speedMul * (1 + this.tokens * TOKEN_SPEED_BONUS);
     if (boosting) top *= 1 + BOOST_TOP * this.boostStrength;
+    if (this.sudoTime > 0) top *= 1.15;
     else if (!this.onRoad) top *= OFFROAD_CAP;
     let thr = spun || this.stallTime > 0 ? 0 : clamp(this.input.throttle || 0, -1, 1);
     if (boosting) thr = 1;
@@ -714,10 +758,11 @@ export class Kart {
       vF = vF > 0 ? Math.max(0, vF - COAST * h) : Math.min(0, vF + COAST * h);
     }
     if (vF > top) vF = top + (vF - top) * Math.exp(-(this.onRoad ? 1.6 : 3.5) * h);
-    vF -= SLOPE_GRAVITY * this.slope * h;
+    if (!this._flying) vF -= SLOPE_GRAVITY * this.slope * h;
 
     // lateral grip; part of the scrubbed lateral speed is returned forward so drifts keep momentum
-    const grip = spun ? SPIN_GRIP : this.airborne ? AIR_GRIP : this.isDrifting ? DRIFT_GRIP : this.onRoad ? ROAD_GRIP : OFFROAD_GRIP;
+    let grip = spun ? SPIN_GRIP : this.airborne ? AIR_GRIP : this.isDrifting ? DRIFT_GRIP : this.onRoad ? ROAD_GRIP : OFFROAD_GRIP;
+    if (this.slickTime > 0 && !this.airborne) grip *= 0.22; // coolant: slides wide
     const newR = vR * Math.exp(-grip * h);
     if (!spun && vF > 0) vF += Math.abs(vR - newR) * (this.isDrifting ? 0.85 : 0.6);
     vR = newR;
@@ -731,7 +776,12 @@ export class Kart {
   // Ground follow, walls, off-road and boost pads (once per frame).
   _follow(track, dt) {
     if (!track) return;
-    const c = track.getClosest(this.position, this.trackIndex >= 0 ? this.trackIndex : undefined);
+    let c = track.getClosest(this.position, this.trackIndex >= 0 ? this.trackIndex : undefined, _closest);
+    // recovery: far under or beside the road (wrong level, thrown out) or stuck in the air
+    if (!this.frozen && (c.point.y - this.position.y > RESPAWN_BELOW || Math.abs(c.lateral) > RESPAWN_SIDE || this._airT > MAX_AIR_TIME)) {
+      this.respawn(track);
+      c = track.getClosest(this.position, this.trackIndex, _closest);
+    }
     this.trackIndex = c.index;
     let lat = c.lateral;
     const limit = track.wallLimit - WALL_MARGIN;
@@ -758,7 +808,8 @@ export class Kart {
     }
     this.lateral = lat;
     this.onRoad = Math.abs(lat) <= track.width / 2;
-    this.position.y = c.point.y;
+    this._vertical(c, dt, track.samples?.[c.index]?.curvature ?? 0);
+    if (this._grounded && this.onRoad && !this.frozen) this._safeIndex = c.index;
 
     // slope along the kart's forward direction (uphill > 0)
     const S = track.samples;
@@ -774,13 +825,52 @@ export class Kart {
         const dx = this.position.x - p.position.x, dz = this.position.z - p.position.z;
         const sh = Math.sin(p.heading), ch = Math.cos(p.heading);
         const along = dx * sh + dz * ch, across = -dx * ch + dz * sh;
-        if (Math.abs(along) < (p.length || 6) / 2 + 0.6 && Math.abs(across) < (p.width || 4) / 2 + 0.5) {
+        if (Math.abs(along) < (p.length || 6) / 2 + 0.6 && Math.abs(across) < (p.width || 4) / 2 + 0.5 && Math.abs(this.position.y - p.position.y) < 2.5) {
           this._padCd = 0.5;
           this.boost(1.2, 1, 'pad');
           break;
         }
       }
     }
+  }
+
+  // Vertical motion. On the ground the kart rides the road and vy is the motion along the slope; when the road
+  // falls away faster than GRAVITY would pull the kart down (ramp lip, drop to a lower floor) it flies ballistically.
+  _vertical(c, dt, curvature) {
+    const g = c.point.y, t = c.tangent, th = Math.hypot(t.x, t.z) || 1;
+    const along = (this.velocity.x * t.x + this.velocity.z * t.z) / th;
+    // rise per unit of along-track speed; the ground under the kart moves along the centerline faster on the
+    // inside of a bend (flat road cross-section)
+    const grade = (t.y / th) / Math.max(0.3, 1 - curvature * c.lateral);
+    const roadVy = grade * along;
+    if (this.frozen) { this.position.y = g; this.vy = 0; this._grounded = true; this._grade = grade; }
+    else if (this._grounded) {
+      // last frame's grade at this frame's speed: only a change of slope (not of speed) can lift the kart off
+      const vLaunch = this._grade * along;
+      if (g < this.position.y + vLaunch * dt - 0.5 * (GRAVITY + STICK) * dt * dt) {
+        this._grounded = false; this._airT = 0;
+        this.position.y += vLaunch * dt - 0.5 * GRAVITY * dt * dt;
+        this.vy = vLaunch - GRAVITY * dt;
+      } else { this.position.y = g; this.vy = roadVy; this._grade = grade; }
+    } else {
+      this.position.y += this.vy * dt - 0.5 * GRAVITY * dt * dt;
+      this.vy -= GRAVITY * dt;
+      this._airT += dt;
+      if (this.position.y <= g) {
+        if (this._flying) {
+          const strength = clamp((roadVy - this.vy) / 25, 0, 1);
+          this._landT = 0; this._landAmp = 0.06 + 0.14 * strength;
+          bus.emit('land', { kart: this, strength });
+        }
+        this._grounded = true; this._flying = false; this._airT = 0;
+        this.position.y = g; this.vy = roadVy; this._grade = grade;
+      } else if (!this._flying && this.position.y - g > JUMP_GAP) {
+        this._flying = true;
+        bus.emit('jump', { kart: this });
+      }
+    }
+    this.airborne = this._hopping || this._flying;
+    this.velocity.y = this.vy;
   }
 
   _animate(dt) {
@@ -803,11 +893,14 @@ export class Kart {
     // drifting: the body swings its nose into the corner (snappy on entry, eases back out) so the slide reads
     const driftYawTarget = this.isDrifting && !(this.spinTime > 0) ? this.driftDir * (0.4 + 0.08 * this.steer * this.driftDir) : 0;
     this._driftYaw = lerp(this._driftYaw, driftYawTarget, k(driftYawTarget ? 7 : 5));
-    m.root.rotation.set(-Math.atan(this.slope) + this._pitch, -this._driftYaw, this._lean);
+    // in the air the nose follows the arc; filtered so slope changes never snap
+    const slopeVis = this._flying ? clamp(this.vy / Math.max(4, Math.abs(this.speed)), -0.7, 0.7) : this.slope;
+    this._visSlope = lerp(this._visSlope, slopeVis, k(20));
+    m.root.rotation.set(-Math.atan(this._visSlope) + this._pitch, -this._driftYaw, this._lean);
 
     // squash on landing, stretch in the air
     let sq = 0;
-    if (this._landT < 0.4) sq = 0.06 * Math.exp(-this._landT * 14); // damped settle, no spring wobble
+    if (this._landT < 0.4) sq = this._landAmp * Math.exp(-this._landT * 14); // damped settle, no spring wobble
     if (this.airborne) sq = -0.025;
     m.shell.scale.set(1 + sq * 0.5, 1 - sq, 1 + sq * 0.5);
     m.shell.position.y = this._hopY;
@@ -818,6 +911,7 @@ export class Kart {
     if (this.stallTime > 0) sy = Math.abs(Math.sin(t * 31)) * 0.04;
     if (this.frozen && this.input.throttle > 0.3) sy = Math.sin(t * 70) * 0.012;
     m.shell.position.x = sx; m.shell.position.z = sz; m.shell.position.y += sy;
+    this.mesh.visible = !(this.invulnTime > 0) || Math.floor(this.invulnTime * 12) % 2 === 0; // respawn blink
 
     // spin-out: one full eased turn plus wobble
     if (this.spinTime > 0) {
@@ -875,6 +969,10 @@ export function resolveKartCollisions(karts, bus) {
       const overlap = minD - d;
       a.position.x -= nx * overlap * (wb / wsum); a.position.z -= nz * overlap * (wb / wsum);
       b.position.x += nx * overlap * (wa / wsum); b.position.z += nz * overlap * (wa / wsum);
+      if ((a.sudoTime > 0) !== (b.sudoTime > 0)) { // sudo: whoever you touch spins out
+        const v = a.sudoTime > 0 ? b : a, by = v === a ? b : a;
+        if (!(v.spinTime > 0) && !(v.invulnTime > 0)) { v.spinOut(1.2); if (bus) bus.emit('hit', { kart: v, by, item: 'sudo' }); }
+      }
       const vn = (b.velocity.x - a.velocity.x) * nx + (b.velocity.z - a.velocity.z) * nz;
       if (vn >= 0) continue; // already separating
       const jImp = (-(1 + 0.5) * vn) / (1 / wa + 1 / wb) + 1.5; // small extra shove so bumps feel punchy

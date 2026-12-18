@@ -1,4 +1,6 @@
 // Race logic: track position, checkpoints + lap counting, progress, places, finish, best laps, standings.
+import { closestResult } from './world/centerline.js';
+const _g = closestResult(); // reused each frame in update()
 const CHECKPOINTS = [0.25, 0.5, 0.75];
 const CP_WINDOW = 0.2; // a checkpoint counts while u is inside [cp, cp + window)
 const TIE_EPS = 0.05; // progress difference (units) treated as a tie -> keep previous order
@@ -66,7 +68,7 @@ export function createRace({ track, karts, totalLaps, bus }) {
   function update(dt) {
     if (started) raceTime += dt;
     for (const k of karts) {
-      const g = track.getClosest(k.position, k.trackIndex >= 0 ? k.trackIndex : undefined);
+      const g = track.getClosest(k.position, k.trackIndex >= 0 ? k.trackIndex : undefined, _g);
       k.trackIndex = g.index; k.trackU = g.u; k.lateral = g.lateral;
       const s = state.get(k);
       const u = g.u;
