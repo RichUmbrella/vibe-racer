@@ -1,3 +1,5 @@
+import { bindTouchPrefs, touchPrefs } from './touch.js';
+import { getPads } from './input.js';
 // HUD and menus: all DOM UI inside #ui.
 import { bus } from './bus.js';
 import { ITEMS, POINTS, MAX_TOKENS } from './data.js';
@@ -53,6 +55,17 @@ const STAT_KEYS = [['speed', 'SPD'], ['accel', 'ACC'], ['handling', 'HDL'], ['we
 const KEYMAP = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', a: 'left', d: 'right', w: 'up', s: 'down', A: 'left', D: 'right', W: 'up', S: 'down', Enter: 'ok', Escape: 'back', Backspace: 'back' };
 
 const CONTROLS_HTML = `
+<div class="touch-tip">
+  <div class="touch-options">
+    <button type="button" role="switch" data-option="auto">Auto gas<i aria-hidden="true"></i></button>
+    <button type="button" role="switch" data-option="chat">Racer chat<i aria-hidden="true"></i></button>
+  </div>
+  <div class="gesture-tips">
+    <span><b>Left</b> Drag sideways to steer.</span>
+    <span><b>Right</b> <span class="manual-tip">Hold for gas. </span>Swipe up to drift, down to brake. Tap to use an item.</span>
+    <span class="pause-tip">Release a charged drift to boost. Hold the map to look back.</span>
+  </div>
+</div>
 <div class="controls">
   <div class="ctl-col"><h3>Keyboard</h3><dl>
     <dt><kbd>W</kbd><kbd>&uarr;</kbd></dt><dd>Accelerate</dd>
@@ -198,7 +211,7 @@ function drawPortrait(canvas, ch) {
   }
 }
 
-export function createHUD(root) {
+export function createHUD(root, input) {
   root.classList.add('ck-ui');
   root.innerHTML = `
 <div class="ck-menu hidden">
@@ -306,6 +319,7 @@ export function createHUD(root) {
   </div>
 </div>`;
 
+  bindTouchPrefs(root);
   const $ = (sel) => root.querySelector(sel);
   const R = {
     menu: $('.ck-menu'), race: $('.ck-race'), results: $('.ck-results'), pause: $('.ck-pause'),
@@ -348,6 +362,17 @@ export function createHUD(root) {
   const SCREENS = { mode: ['modeRow', 'modeIdx'], chars: ['charGrid', 'charIdx'], diff: ['diffRow', 'diffIdx'], track: ['trackRow', 'trackIdx'], cup: ['cupRow', 'cupIdx'] };
   const BACK = { mode: 'title', chars: 'mode', diff: 'chars', track: 'diff', cup: 'diff' };
 
+  // Use the same navigation history as Escape and gamepad Back.
+  for (const section of R.screens) {
+    if (!(section.dataset.screen in BACK)) continue;
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'back-touch btn btn-alt';
+    back.textContent = 'Back';
+    back.addEventListener('click', () => menuNav('back'));
+    section.prepend(back);
+  }
+
   function gridNav(items, a, fallback = 0) {
     const n = items.length; if (!n) return;
     let i = items.indexOf(document.activeElement); if (i < 0) i = Math.min(fallback, n - 1);
@@ -358,6 +383,7 @@ export function createHUD(root) {
     else if (a === 'up' && cols < n) i = (i - cols + n) % n;
     else if (a === 'down' && cols < n) i = (i + cols) % n;
     items[i].focus({ preventScroll: true });
+    if (document.documentElement.classList.contains('touch')) items[i].scrollIntoView({ block: 'nearest' });
     if (a === 'ok') items[i].click();
   }
   const menuNav = (a) => {
@@ -399,7 +425,7 @@ export function createHUD(root) {
   function padLoop(t) {
     padRaf = 0;
     if (!nav) return;
-    const p = [...(navigator.getGamepads?.() || [])].find(Boolean);
+    const p = [...getPads()].find(Boolean);
     if (p) {
       const b = (i) => !!p.buttons[i]?.pressed;
       const ax = p.axes[0] || 0, ay = p.axes[1] || 0;
@@ -422,6 +448,7 @@ export function createHUD(root) {
   function showScreen(name) {
     const m = menuState; if (!m) return;
     m.screen = name;
+    R.menu.scrollTop = 0;
     for (const s of R.screens) s.classList.toggle('active', s.dataset.screen === name);
     const focusEl = name === 'title' ? R.menu.querySelector('[data-act="play"]') : R[SCREENS[name][0]].children[m[SCREENS[name][1]]];
     focusEl?.focus({ preventScroll: true });
@@ -445,7 +472,7 @@ export function createHUD(root) {
       const cv = b.querySelector('canvas');
       if (pics[i]) cv.getContext('2d')?.drawImage(pics[i], 0, 0); else drawPortrait(cv, ch);
       b.addEventListener('focus', () => { m.charIdx = i; });
-      b.addEventListener('pointerenter', () => b.focus({ preventScroll: true }));
+      b.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') b.focus({ preventScroll: true }); });
       b.addEventListener('click', () => { m.charIdx = i; showScreen('diff'); });
       R.charGrid.appendChild(b);
     });
@@ -456,7 +483,7 @@ export function createHUD(root) {
       b.className = `diff-card diff-${esc(d.id)}`;
       b.innerHTML = `<span class="diff-pips">${'<i></i>'.repeat(info.pips)}</span><span class="diff-name">${esc(d.name)}</span><span class="diff-desc">${esc(info.desc)}</span><span class="diff-speed">Speed ${Math.round(d.speedMul * 100)}%</span>`;
       b.addEventListener('focus', () => { m.diffIdx = i; });
-      b.addEventListener('pointerenter', () => b.focus({ preventScroll: true }));
+      b.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') b.focus({ preventScroll: true }); });
       b.addEventListener('click', () => {
         m.diffIdx = i;
         if (m.mode === 'single' && m.tracks.length === 1) start({ trackId: m.tracks[0].id }); // nothing to choose
@@ -470,7 +497,7 @@ export function createHUD(root) {
       b.className = `diff-card ${cls}`;
       b.innerHTML = html;
       b.addEventListener('focus', () => { m[idxKey] = i; });
-      b.addEventListener('pointerenter', () => b.focus({ preventScroll: true }));
+      b.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') b.focus({ preventScroll: true }); });
       b.addEventListener('click', () => { m[idxKey] = i; onClick(); });
       row.appendChild(b);
     };
@@ -486,7 +513,7 @@ export function createHUD(root) {
   }
   [...R.modeRow.children].forEach((b, i) => {
     b.addEventListener('focus', () => { if (menuState) menuState.modeIdx = i; });
-    b.addEventListener('pointerenter', () => b.focus({ preventScroll: true }));
+    b.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') b.focus({ preventScroll: true }); });
     b.addEventListener('click', () => { if (!menuState) return; menuState.modeIdx = i; menuState.mode = i === 0 ? 'gp' : 'single'; showScreen('chars'); });
   });
 
@@ -502,6 +529,10 @@ export function createHUD(root) {
 
   function resetRaceCache() {
     for (const k in last) delete last[k];
+    curPlayer = null;
+    chatterAt = -Infinity;
+    quietUntil = 0;
+    input?.setItem('');
     wrongTime = 0;
     R.wrong.classList.remove('on');
     R.vignette.classList.remove('on');
@@ -517,7 +548,7 @@ export function createHUD(root) {
     const samples = track?.samples || [];
     let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (const s of samples) { minX = Math.min(minX, s.pos.x); maxX = Math.max(maxX, s.pos.x); minZ = Math.min(minZ, s.pos.z); maxZ = Math.max(maxZ, s.pos.z); }
-    const pad = 12 * dpr;
+    const pad = Math.min(12 * dpr, w * 0.105);
     const sc = samples.length ? Math.min((w - pad * 2) / Math.max(1, maxX - minX), (h - pad * 2) / Math.max(1, maxZ - minZ)) : 1;
     const ox = (w - (maxX - minX) * sc) / 2, oz = (h - (maxZ - minZ) * sc) / 2;
     const map = (x, z) => [ox + (x - minX) * sc, oz + (z - minZ) * sc];
@@ -644,20 +675,31 @@ export function createHUD(root) {
   }
 
   // ---------- bus ----------
-  let curPlayer = null, chatterAt = 0, resTimer = 0, tallyRaf = 0;
+  let curPlayer = null, chatterAt = -Infinity, quietUntil = 0, resTimer = 0, tallyRaf = 0;
+  function quietChat(ms) {
+    R.ticker.classList.remove('show');
+    quietUntil = Math.max(quietUntil, performance.now() + ms);
+  }
   bus.on('final-lap', (e) => { if (e?.kart?.isPlayer) api.flash('FINAL ITERATION — ship it!'); });
   bus.on('lap', (e) => {
     if (!e?.kart?.isPlayer) return;
+    quietChat(2300);
+    R.quip.classList.remove('show');
     R.toast.textContent = `Iteration ${e.lap}/${totalLapsSeen}`;
     retrigger(R.toast, 'show');
   });
   bus.on('finish', (e) => {
     if (!e?.kart?.isPlayer) return;
+    quietChat(5500);
     api.flash(`FINISH! ${e.place}${ordinal(e.place)}`);
   });
   bus.on('spin', (e) => {
     if (!e?.kart?.isPlayer) return;
-    R.quip.textContent = pick(SPIN_QUIPS);
+    quietChat(2200);
+    R.toast.classList.remove('show');
+    const line = document.createElement('span');
+    line.className = 'incident'; line.textContent = pick(SPIN_QUIPS);
+    R.quip.replaceChildren(line);
     retrigger(R.quip, 'show');
   });
   bus.on('tokens-lost', (e) => {
@@ -674,9 +716,11 @@ export function createHUD(root) {
   // rival chatter: short code-review comments, throttled so it stays a gag rather than spam
   function chatter(kart, lines) {
     const now = performance.now();
-    if (!kart || kart.isPlayer || now - chatterAt < 2500) return;
+    if (!touchPrefs.chat || !kart || kart.isPlayer || !curPlayer || curPlayer.finished ||
+        now < quietUntil || now - chatterAt < (document.documentElement.classList.contains('touch') ? 6500 : 2500) || !document.body.classList.contains('playing') ||
+        R.wrong.classList.contains('on')) return;
     chatterAt = now;
-    R.ticker.innerHTML = `<b style="color:${nameHex(kart.character)}">${esc(kart.name)}</b> ${esc(pick(lines))}`;
+    R.ticker.innerHTML = `<b style="--racer:${nameHex(kart.character)}">${esc(kart.name)}</b>${esc(pick(lines))}`;
     retrigger(R.ticker, 'show');
   }
   bus.on('place-change', (e) => {
@@ -758,6 +802,7 @@ export function createHUD(root) {
         R.slot.classList.toggle('full', !!item && !rolling);
         const def = item ? ITEMS[item] : null;
         R.icon.textContent = rolling ? '' : def?.icon ?? (item ? '?' : '');
+        input?.setItem(def && !rolling ? def.icon : '');
         R.itemName.textContent = rolling ? '' : def?.name ?? '';
         if (gotItem) retrigger(R.slot, 'land');
       }
@@ -768,6 +813,11 @@ export function createHUD(root) {
       if (last.dl !== dl || last.drifting !== drifting) {
         last.dl = dl; last.drifting = drifting;
         R.pip.dataset.l = String(dl);
+        const hint = document.querySelector('.drift-hint');
+        if (hint) {
+          hint.textContent = dl > 0 ? 'Release' : 'Drift';
+          hint.parentElement.toggleAttribute('data-charge', dl > 0);
+        }
         R.pip.classList.toggle('on', drifting);
       }
 
@@ -796,7 +846,7 @@ export function createHUD(root) {
         wrongTime = along < -2 ? wrongTime + dt : 0;
         wrong = wrongTime > 1;
       } else wrongTime = 0;
-      if (last.wrong !== wrong) { last.wrong = wrong; R.wrong.classList.toggle('on', wrong); }
+      if (last.wrong !== wrong) { if (wrong) quietChat(1800); last.wrong = wrong; R.wrong.classList.toggle('on', wrong); }
 
       // tokens
       const tok = player.tokens | 0;
@@ -804,7 +854,7 @@ export function createHUD(root) {
         const up = last.tok !== undefined && tok > last.tok;
         last.tok = tok;
         const full = tok >= MAX_TOKENS;
-        R.tokN.textContent = full ? `${tok}/${MAX_TOKENS} context window full` : `${tok}/${MAX_TOKENS} tokens`;
+        R.tokN.textContent = document.documentElement.classList.contains('touch') ? `${tok}/${MAX_TOKENS}` : full ? `${tok}/${MAX_TOKENS} context window full` : `${tok}/${MAX_TOKENS} tokens`;
         R.tokens.classList.toggle('full', full);
         if (up) retrigger(R.tokens, 'pop');
       }
@@ -852,6 +902,7 @@ export function createHUD(root) {
       }
       if (cup) resTimer = setTimeout(() => showStandings(cup), 2800);
       R.results.classList.remove('hidden');
+      R.results.scrollTop = 0;
       R.resBtns.firstChild.focus({ preventScroll: true });
       refreshNav();
     },
@@ -885,6 +936,7 @@ export function createHUD(root) {
     hideLoading() { R.loading.classList.add('hidden'); },
     showPause(visible, opts) {
       if (opts) pauseOpts = opts;
+      if (visible) quietChat(300);
       R.pause.classList.toggle('hidden', !visible);
       if (visible) R.pause.querySelector('[data-act="resume"]').focus({ preventScroll: true });
       else if (R.pause.contains(document.activeElement)) document.activeElement.blur();

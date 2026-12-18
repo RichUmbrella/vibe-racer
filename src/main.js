@@ -10,7 +10,7 @@ import { CHARACTERS, DIFFICULTIES, TOTAL_LAPS, TRACKS, CUPS, POINTS } from './da
 import { createTrack } from './track.js';
 import { Kart, resolveKartCollisions } from './kart.js';
 import { createChaseCamera } from './camera.js';
-import { createInput } from './input.js';
+import { createInput, getPads } from './input.js';
 import { createAI } from './ai.js';
 import { createRace } from './race.js';
 import { createItemSystem } from './items.js';
@@ -21,7 +21,21 @@ import { createHazardSystem } from './hazards.js';
 import { createAudio } from './audio.js';
 
 // antialias off on the canvas: the composer's MSAA render target does the anti-aliasing
-const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+} catch (err) {
+  // Browsers without WebGL 2 cannot draw the original track. Avoid an endless loading screen.
+  const splash = document.getElementById('splash');
+  splash.classList.add('no-webgl');
+  splash.innerHTML = `<div class="logo" aria-label="Vibe Racer">
+    <div class="logo-word w1" data-text="VIBE"><span>VIBE</span></div>
+    <div class="logo-word w2" data-text="RACER"><span>RACER</span></div>
+  </div><p>This game needs WebGL 2 for 3D graphics.<br>Open the game in Safari or Chrome with hardware acceleration enabled.</p>
+  <button type="button" class="btn">Try again</button>`;
+  splash.querySelector('button').onclick = () => location.reload();
+  throw err;
+}
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -75,7 +89,8 @@ function applyQuality() {
   const [pr, samples] = QUALITY[qLevel];
   bloom.enabled = samples > 0; // the two lowest levels also drop bloom
   const ratio = Math.min(pr, Math.sqrt(MAX_PIXELS / (innerWidth * innerHeight)));
-  const n = Math.min(samples, renderer.capabilities.maxSamples);
+  // Some GPUs (iPhones) multisample half-float targets only at certain counts: pick a supported one.
+  const n = hdrSamples ? Math.max(0, ...hdrSamples.filter(x => x <= samples)) : Math.min(samples, renderer.capabilities.maxSamples);
   for (const rt of [composer.renderTarget1, composer.renderTarget2]) if (rt.samples !== n) { rt.samples = n; rt.dispose(); }
   renderer.setPixelRatio(ratio);
   renderer.setSize(innerWidth, innerHeight);
@@ -85,6 +100,7 @@ function applyQuality() {
 // Governor: steps on the game's own work (GPU timer query around composer.render + CPU time of frame()), not the
 // frame interval, so a throttled/background tab, alt-tab or compositor jank can't force a downgrade.
 const gl = renderer.getContext();
+const hdrSamples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES);
 const tq = gl.getExtension('EXT_disjoint_timer_query_webgl2');
 const qPending = [], qFree = [], qLeftAt = QUALITY.map(() => -Infinity);
 let qGpu = 0, qCpu = 0, qInt = 0, qSlow = 0, qFast = 0, qPrevTs = 0, qIgnoreUntil = 0, qWasRacing = false;
@@ -136,11 +152,24 @@ function governQuality(ts, dt, cpuMs) {
 }
 applyQuality();
 
-addEventListener('resize', () => {
-  camera.aspect = innerWidth / innerHeight;
-  camera.updateProjectionMatrix();
+let width = innerWidth, height = innerHeight;
+function frameCamera() {
+  camera.aspect = width / height;
+  if (width < height && document.documentElement.classList.contains('touch')) {
+    // Leave a little more road at the bottom in portrait without stretching the scene.
+    camera.setViewOffset(width, height, 0, height * 0.065, width, height);
+  } else {
+    camera.clearViewOffset();
+  }
+}
+function fitGame() {
+  if (!innerWidth || !innerHeight || (width === innerWidth && height === innerHeight)) return;
+  width = innerWidth; height = innerHeight;
+  frameCamera();
   applyQuality();
-});
+}
+addEventListener('resize', fitGame);
+window.visualViewport?.addEventListener('resize', fitGame);
 
 let track = null, trackId = null;
 // Builds course `id` (disposing the current one) unless it is already loaded.
@@ -154,7 +183,8 @@ function loadTrack(id) {
 loadTrack(TRACKS[0].id);
 const stages = createStages(bus);
 const input = createInput();
-const hud = createHUD(document.getElementById('ui'));
+frameCamera();
+const hud = createHUD(document.getElementById('ui'), input);
 const audio = createAudio(bus);
 const fx = createEffects(scene, bus);
 const chase = createChaseCamera(camera);
@@ -168,6 +198,7 @@ const timer = new THREE.Timer();
 let time = 0;
 
 function disposeSession() {
+  input.clearTouch();
   if (!session) return;
   for (const k of session.karts) { scene.remove(k.mesh); k.dispose?.(); }
   session.items.dispose();
@@ -301,6 +332,7 @@ function updateSession(dt, inp) {
   s.race.update(dt);
 
   if (s.state === 'racing' && s.player.finished) {
+    input.clearTouch();
     s.state = 'finished'; s.stateTime = 0;
   }
   if (s.state === 'finished' && !s.resultsShown && (s.stateTime > 5 || s.karts.every((k) => k.finished))) {
@@ -352,10 +384,11 @@ function frame(ts) {
   const dt = Math.max(0, Math.min(timer.getDelta(), 1 / 20)); // rAF timestamp can precede the Timer start on frame 1
   time += dt;
   const cpu0 = performance.now();
-  const inp = input.poll();
+  const inp = input.poll(session?.state === 'racing' && !paused);
 
   if (session && inp.pause && session.state !== 'finished') {
     paused = !paused;
+    input.clearTouch();
     hud.showPause(paused, { onResume: () => { paused = false; hud.showPause(false); audio.setPaused?.(false); }, onQuit: quitToMenu });
     audio.setPaused?.(paused);
   }
@@ -383,7 +416,7 @@ function frame(ts) {
 let padMode = false;
 addEventListener('mousemove', () => { padMode = false; });
 function padActive() {
-  for (const gp of navigator.getGamepads ? navigator.getGamepads() : []) {
+  for (const gp of getPads()) {
     if (gp?.connected && (gp.buttons.some((b) => b.pressed) || gp.axes.some((a) => Math.abs(a) > 0.5))) return true;
   }
   return false;
@@ -397,7 +430,7 @@ function goFullscreen() {
     .then(() => navigator.keyboard?.lock?.(['Escape']))
     .catch(() => {}); // refused (no gesture / not allowed): keep playing windowed
 }
-addEventListener('pointerdown', goFullscreen);
+addEventListener('pointerdown', e => { if (e.pointerType === 'mouse' && !document.documentElement.classList.contains('touch')) goFullscreen(); });
 addEventListener('keydown', (e) => { if (e.key !== 'F11') goFullscreen(); });
 
 quitToMenu();
