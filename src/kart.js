@@ -216,7 +216,7 @@ function plateMaterial(ch) {
     g.strokeText(letter, 64, 29); g.fillStyle = css(ch.body); g.fillText(letter, 64, 29);
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = 4;
+    tex.anisotropy = 8;
     return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.3, metalness: 0.05 });
   });
 }
@@ -430,7 +430,7 @@ function designHead(ch) {
 }
 
 // ---- Kart model -----------------------------------------------------------
-function buildModel(character) {
+export function buildModel(character) {
   const root = new THREE.Group();     // tilt (slope pitch, accel pitch, lean)
   const shell = new THREE.Group();    // hop offset, squash, spin, shake
   root.add(shell);

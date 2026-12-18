@@ -159,6 +159,16 @@ function rackFaceMaterial() {
         // header strip + a faint light bar glowing in the tint colour
         float head = step(vSize.y - 0.7, vCell.y);
         col = mix(col, vTint * (0.9 + 0.5 * uAmbient.r), head);
+        // failing racks (from the lap-2 breakdown): current packets racing up the cabinet rails, flickering on and off
+        float zap = smoothstep(0.05, 1.0, uBlend) * (0.6 + 0.4 * clamp(uBlend - 1.0, 0.0, 1.0));
+        if (zap > 0.0) {
+          float rw = max(0.06, fwidth(f.x) * 1.5);
+          float rail = 1.0 - smoothstep(0.0, rw, min(f.x, 1.0 - f.x));
+          float live = step(1.0 - zap * 0.55, h1(vec2(id.x, floor(uTime * 1.7 + vSeed))));
+          float pkt = pow(fract(vCell.y * 0.12 - uTime * (1.6 + 1.4 * r) + h1(vec2(id.x, vSeed))), 10.0);
+          float flick = step(0.25, h1(vec2(id.x, floor(uTime * 24.0))));
+          col += vec3(0.5, 1.4, 3.6) * rail * live * flick * (0.25 + 2.5 * pkt) * zap * detail;
+        }
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>

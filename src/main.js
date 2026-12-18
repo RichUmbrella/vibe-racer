@@ -5,7 +5,6 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
-import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { bus } from './bus.js';
 import { CHARACTERS, DIFFICULTIES, TOTAL_LAPS, TRACKS, CUPS, POINTS } from './data.js';
 import { createTrack } from './track.js';
@@ -44,8 +43,8 @@ bloom.materialHighPassFilter.fragmentShader = bloom.materialHighPassFilter.fragm
   'vec4 texel = texture2D( tDiffuse, vUv ); texel = any(isnan(texel)) || any(isinf(texel)) ? vec4(0.0) : min(texel, vec4(64.0));');
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
-// SMAA in display space: MSAA resolves before tone mapping, so high-contrast edges (karts against the bright sky) still stair-step
-composer.addPass(new SMAAPass());
+// No SMAA: on top of MSAA it smeared texture detail (measured 20-40% less detail on walls/hills). Edge quality comes
+// from MSAA plus supersampling at the top quality level instead.
 // final grade in display space: vibrance (lifts muted colours more than already-saturated ones) + soft vignette
 composer.addPass(new ShaderPass({
   uniforms: { tDiffuse: { value: null }, uVibrance: { value: 0.22 }, uVignette: { value: 0.28 } },
@@ -63,15 +62,16 @@ composer.addPass(new ShaderPass({
 }));
 // GTAOPass skipped: it re-renders the scene for normals/depth and costs far too much for 60 fps on a mid laptop.
 
-// Render quality: [pixel ratio, MSAA samples], best first. Internal resolution is also capped at ~1440p worth of
-// pixels (fullscreen on a big monitor at 1.5x would otherwise render 4K with 8x MSAA). Steps down when frames run long.
-const QUALITY = [[1.25, 4], [1, 4], [1, 2], [0.85, 0], [0.7, 0]]; // starts at 4x: 8x HDR MSAA at 1.5x ate most of a laptop GPU frame
-const MAX_PIXELS = 2560 * 1440;
+// Render quality: [render scale, MSAA samples], best first. Scale > 1 supersamples (rendered larger, downscaled by
+// the browser): it removes texture shimmer and edge crawl that MSAA alone leaves. Internal resolution is capped at
+// 4K worth of pixels. The governor steps down when the game's own GPU/CPU time runs long.
+const QUALITY = [[1.5, 4], [1.25, 4], [1, 4], [1, 2], [0.85, 0], [0.7, 0]];
+const MAX_PIXELS = 3840 * 2160;
 let qLevel = 0;
 function applyQuality() {
   const [pr, samples] = QUALITY[qLevel];
   bloom.enabled = samples > 0; // the two lowest levels also drop bloom
-  const ratio = Math.min(devicePixelRatio, pr, Math.sqrt(MAX_PIXELS / (innerWidth * innerHeight)));
+  const ratio = Math.min(pr, Math.sqrt(MAX_PIXELS / (innerWidth * innerHeight)));
   const n = Math.min(samples, renderer.capabilities.maxSamples);
   for (const rt of [composer.renderTarget1, composer.renderTarget2]) if (rt.samples !== n) { rt.samples = n; rt.dispose(); }
   renderer.setPixelRatio(ratio);
@@ -400,4 +400,4 @@ quitToMenu();
 requestAnimationFrame(frame);
 
 // debug handle for testing in the console
-window.__game = { get session() { return session; }, get cup() { return cup; }, startRace, onMenuStart, quitToMenu, get quality() { return qLevel; }, get perf() { return { gpuMs: qGpu, cpuMs: qCpu, timerQuery: !!tq }; }, get track() { return track; }, loadTrack, get stage() { return stages.stage; }, bus, scene, camera, renderer };
+window.__game = { get session() { return session; }, get cup() { return cup; }, startRace, onMenuStart, quitToMenu, get quality() { return qLevel; }, get perf() { return { gpuMs: qGpu, cpuMs: qCpu, timerQuery: !!tq }; }, composer, get track() { return track; }, loadTrack, get stage() { return stages.stage; }, bus, scene, camera, renderer };

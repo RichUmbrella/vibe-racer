@@ -1,6 +1,7 @@
 // HUD and menus: all DOM UI inside #ui.
 import { bus } from './bus.js';
 import { ITEMS, POINTS, MAX_TOKENS } from './data.js';
+import { portraitsFor, portraitOf, PORTRAIT_SIZE } from './portraits.js';
 
 const hex = (c) => '#' + ((c ?? 0xffffff) >>> 0).toString(16).padStart(6, '0');
 // Name colour readable on the dark HUD: body colour, else accent, else white (Codex's body is near black).
@@ -428,19 +429,21 @@ export function createHUD(root) {
 
   function buildMenu(m) {
     R.charGrid.innerHTML = '';
+    const pics = portraitsFor(m.characters); // each racer's real 3D model; null without WebGL
     m.characters.forEach((ch, i) => {
       const b = document.createElement('button');
       b.className = 'char-card';
       b.style.setProperty('--c', hex(ch.body));
       b.style.setProperty('--a', hex(ch.accent));
       b.setAttribute('aria-label', `${ch.name}, by ${ch.maker || ch.species}`);
-      b.innerHTML = `<canvas width="192" height="192"></canvas><span class="char-name">${esc(ch.name)}</span><span class="char-species">${esc(ch.maker || ch.species)}</span>
+      b.innerHTML = `<canvas width="${PORTRAIT_SIZE}" height="${PORTRAIT_SIZE}"></canvas><span class="char-name">${esc(ch.name)}</span><span class="char-species">${esc(ch.maker || ch.species)}</span>
         <span class="stats">${STAT_KEYS.map(([k, l]) => `<span class="stat"><b>${l}</b><span class="bar">${'<i></i>'.repeat(5)}</span></span>`).join('')}</span>`;
       b.querySelectorAll('.bar').forEach((bar, j) => {
         const v = Math.max(0, Math.min(5, ch.stats?.[STAT_KEYS[j][0]] ?? 0));
         [...bar.children].forEach((seg, s) => seg.classList.toggle('on', s < v));
       });
-      drawPortrait(b.querySelector('canvas'), ch);
+      const cv = b.querySelector('canvas');
+      if (pics[i]) cv.getContext('2d')?.drawImage(pics[i], 0, 0); else drawPortrait(cv, ch);
       b.addEventListener('focus', () => { m.charIdx = i; });
       b.addEventListener('pointerenter', () => b.focus({ preventScroll: true }));
       b.addEventListener('click', () => { m.charIdx = i; showScreen('diff'); });
@@ -524,17 +527,31 @@ export function createHUD(root) {
       const path = new Path2D();
       samples.forEach((s, i) => { const [x, y] = map(s.pos.x, s.pos.z); i ? path.lineTo(x, y) : path.moveTo(x, y); });
       path.closePath();
+      const road = Math.max(4 * dpr, 15 * sc);
       g.lineJoin = g.lineCap = 'round';
-      g.strokeStyle = 'rgba(10,6,30,0.85)'; g.lineWidth = Math.max(7 * dpr, 26 * sc); g.stroke(path);
-      g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = Math.max(4 * dpr, 18 * sc); g.stroke(path);
-      g.strokeStyle = '#4a3f78'; g.lineWidth = Math.max(2.5 * dpr, 13 * sc); g.stroke(path);
-      // start line
+      g.save(); g.shadowColor = 'rgba(0,0,0,0.55)'; g.shadowBlur = 6 * dpr; g.shadowOffsetY = 2 * dpr; // lift the track off the panel
+      g.strokeStyle = 'rgba(10,6,30,0.95)'; g.lineWidth = road + 5 * dpr; g.stroke(path); g.restore();
+      g.strokeStyle = 'rgba(255,255,255,0.92)'; g.lineWidth = road + 2 * dpr; g.stroke(path);
+      g.strokeStyle = '#3d3368'; g.lineWidth = road; g.stroke(path);
+      // race direction: faint chevrons along the centreline
+      const n = samples.length, every = Math.max(8, Math.round(n / 14));
+      g.strokeStyle = 'rgba(255,255,255,0.4)'; g.lineWidth = 1.2 * dpr;
+      for (let i = every >> 1; i < n; i += every) {
+        const [x, y] = map(samples[i].pos.x, samples[i].pos.z), t = samples[i].tangent, a = Math.atan2(t?.z ?? 0, t?.x ?? 1), c = 0.32 * road;
+        g.beginPath();
+        g.moveTo(x - Math.cos(a - 0.7) * c, y - Math.sin(a - 0.7) * c); g.lineTo(x, y); g.lineTo(x - Math.cos(a + 0.7) * c, y - Math.sin(a + 0.7) * c);
+        g.stroke();
+      }
+      // checkered start line across the road
       const s0 = samples[0], [x0, y0] = map(s0.pos.x, s0.pos.z);
-      const rx = s0.right?.x ?? 1, rz = s0.right?.z ?? 0, len = Math.max(6 * dpr, 16 * sc);
-      g.strokeStyle = '#ffd23f'; g.lineWidth = 2.5 * dpr;
-      g.beginPath(); g.moveTo(x0 - rx * len, y0 - rz * len); g.lineTo(x0 + rx * len, y0 + rz * len); g.stroke();
+      const rx = s0.right?.x ?? 1, rz = s0.right?.z ?? 0, fx = -rz, fz = rx, half = road / 2 + dpr, cell = half / 3;
+      for (let i = -3; i < 3; i++) for (let j = 0; j < 2; j++) {
+        g.fillStyle = (i + j) & 1 ? '#1a1030' : '#ffffff';
+        const cx = x0 + rx * (i + 0.5) * cell + fx * (j - 0.5) * cell, cy = y0 + rz * (i + 0.5) * cell + fz * (j - 0.5) * cell;
+        g.fillRect(cx - cell / 2, cy - cell / 2, cell, cell);
+      }
     }
-    mm = { track, w, h, img, map, dpr };
+    mm = { track, w, h, img, map, dpr, icons: new Map() };
   }
   const setScale = () => { root.style.setProperty('--u', Math.max(0.7, Math.min(1.4, Math.min(innerWidth, innerHeight * 1.6) / 1280)).toFixed(3)); mm.track = null; };
   setScale();
@@ -546,16 +563,57 @@ export function createHUD(root) {
     const g = R.minimap.getContext('2d'); if (!g) return;
     g.clearRect(0, 0, mm.w, mm.h);
     g.drawImage(mm.img, 0, 0);
-    const d = mm.dpr;
-    const draw = (k, isP) => {
-      if (!k?.position) return;
-      const [x, y] = mm.map(k.position.x, k.position.z);
-      g.beginPath(); g.arc(x, y, (isP ? 6 : 4) * d, 0, Math.PI * 2);
-      g.fillStyle = hex(k.character?.body); g.fill();
-      g.lineWidth = (isP ? 2.5 : 1.5) * d; g.strokeStyle = isP ? '#fff' : 'rgba(10,6,30,0.9)'; g.stroke();
-    };
-    for (const k of karts || []) if (k !== player) draw(k, false);
-    draw(player, true);
+    const d = mm.dpr, t = performance.now() / 1000;
+    for (const k of karts || []) if (k !== player && k?.position) drawRacer(g, k, false, d, t);
+    if (player?.position) drawRacer(g, player, true, d, t);
+  }
+  // Round racer icon (3D portrait in a ring of the kart colour), baked once per racer and minimap size.
+  function racerIcon(k, isP) {
+    const id = `${k.character?.id || k.name}|${isP ? 1 : 0}`;
+    let ic = mm.icons.get(id);
+    if (ic !== undefined) return ic;
+    const d = mm.dpr, R = Math.max(5 * mm.dpr, Math.round(mm.w * (isP ? 0.056 : 0.042))), ring = (isP ? 2.5 : 1.8) * d, D = Math.ceil((R + ring) * 2 + 2 * d);
+    const c = document.createElement('canvas'); c.width = c.height = D;
+    const g = c.getContext('2d'), m = D / 2, col = hex(k.character?.body);
+    if (!g) { mm.icons.set(id, null); return null; }
+    g.beginPath(); g.arc(m, m, R, 0, Math.PI * 2);
+    const bg = g.createRadialGradient(m, m - R * 0.4, R * 0.1, m, m, R);
+    bg.addColorStop(0, '#ffffff'); bg.addColorStop(1, col);
+    g.fillStyle = bg; g.fill();
+    const pic = k.character ? portraitOf(k.character) : null;
+    if (pic) { // head fills the circle
+      g.save(); g.clip();
+      const S = PORTRAIT_SIZE, crop = S * 0.78;
+      g.drawImage(pic, (S - crop) / 2, S * 0.04, crop, crop, m - R, m - R, R * 2, R * 2);
+      g.restore();
+    }
+    g.beginPath(); g.arc(m, m, R, 0, Math.PI * 2);
+    g.lineWidth = ring; g.strokeStyle = isP ? '#ffffff' : col; g.stroke();
+    g.beginPath(); g.arc(m, m, R + ring / 2 + 0.6 * d, 0, Math.PI * 2);
+    g.lineWidth = 1.2 * d; g.strokeStyle = 'rgba(10,6,30,0.95)'; g.stroke();
+    ic = { canvas: c, R: R + ring / 2, half: D / 2, col };
+    mm.icons.set(id, ic);
+    return ic;
+  }
+  function drawRacer(g, k, isP, d, t) {
+    const [x, y] = mm.map(k.position.x, k.position.z);
+    const ic = racerIcon(k, isP);
+    const R = ic ? ic.R : (isP ? 6 : 4) * d, col = ic?.col ?? hex(k.character?.body);
+    // heading pointer: a wedge from under the icon out along the kart's facing (map x = world x, map y = world z)
+    const a = Math.atan2(Math.cos(k.heading || 0), Math.sin(k.heading || 0)), tip = R + (isP ? 6 : 4.5) * d, wing = 0.55;
+    g.beginPath();
+    g.moveTo(x + Math.cos(a) * tip, y + Math.sin(a) * tip);
+    g.lineTo(x + Math.cos(a + wing) * R * 0.9, y + Math.sin(a + wing) * R * 0.9);
+    g.lineTo(x + Math.cos(a - wing) * R * 0.9, y + Math.sin(a - wing) * R * 0.9);
+    g.closePath();
+    g.fillStyle = isP ? '#ffffff' : col; g.fill();
+    g.lineWidth = 1.2 * d; g.strokeStyle = 'rgba(10,6,30,0.95)'; g.stroke();
+    if (isP) { // soft pulse so you find yourself at a glance
+      g.beginPath(); g.arc(x, y, R + (2.5 + 1.5 * Math.sin(t * 5)) * d, 0, Math.PI * 2);
+      g.lineWidth = 1.5 * d; g.strokeStyle = 'rgba(255,255,255,0.45)'; g.stroke();
+    }
+    if (ic) g.drawImage(ic.canvas, x - ic.half, y - ic.half);
+    else { g.beginPath(); g.arc(x, y, R, 0, Math.PI * 2); g.fillStyle = col; g.fill(); }
   }
 
   function setText(key, el, v) { if (last[key] !== v) { last[key] = v; el.textContent = v; } }

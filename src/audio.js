@@ -274,6 +274,10 @@ export function createAudio(bus) {
     [74, 78, 81, 86].forEach((m) => tone(t2, mtof(m + up), 1.4, { type: 'sawtooth', vol: 0.08, cutoff: 3000, attack: 0.02, dest: musicBus }));
     kick(t2); noise(t2, 1.2, { type: 'highpass', freq: 6000, vol: 0.18, dest: musicBus });
   });
+  on('dc-zap', (e) => { // failing-rack arc: short electric crackle by distance
+    const v = nearPos(e.position) * (e.strength ?? 1); if (v < 0.04) return;
+    const t = T(); noise(t, 0.12, { type: 'highpass', freq: 3500, vol: 0.35 * v }); tone(t, 120, 0.1, { type: 'square', vol: 0.12 * v, slideTo: 60, cutoff: 1800 });
+  });
   on('dc-impact', (e) => { // falling debris / dropped obstacles landing: a crash scaled by distance to the player
     if (!course || !lastPlayer || !ctx) return;
     const p = lastPlayer.position, d = Math.hypot(e.position.x - p.x, e.position.y - p.y, e.position.z - p.z);

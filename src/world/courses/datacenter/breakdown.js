@@ -8,6 +8,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { bus } from '../../../bus.js';
 import { createSubagents, GROUPS, G_STRIDE, random, rnd, refillRandom } from './subagents.js';
+import { createElectric } from './electric.js';
 
 const STEAM_MAX = 2600, SPARK_MAX = 1400; // 4000 particles
 const RANGE = 110;                         // emitters and spawns only run this close to the focus
@@ -316,6 +317,7 @@ export function createBreakdown(scene, renderer, ctx) {
     steam.emit();
   }
   function resetAll() {
+    electric.reset();
     sub.reset(); steam.clear(); sparks.clear();
     for (const h of hazards) h.active = false;
     for (const f of fallers) f.state = 0;
@@ -443,6 +445,13 @@ export function createBreakdown(scene, renderer, ctx) {
   // -- damaged racks near the focus: steam and smoke from the tops, spark showers from the faces
   // Emitters live in their own small functions taking objects and ints: V8 optimizes them on their own call counts,
   // so the rnd calls inside get inlined (no boxed doubles), whatever it decided for the caller.
+  // failing racks: arcs crawl over and shoot out of rack faces from the start of the breakdown
+  const zap = { position: new THREE.Vector3(), strength: 0 };
+  const electric = createElectric(scene, racks, {
+    sparkBurst: (x, y, z, nx, nz, n, power) => sparkBurst(x, y, z, nx, nz, n, power),
+    onZap: (p, strength) => { zap.position.copy(p); zap.strength = strength; bus.emit('dc-zap', zap); },
+  });
+  added.push(electric.mesh);
   function rackPuff(R) {
     const dark = random() < s2 * 0.6;
     PA[0] = R.x - R.fx * R.d * 0.5 + rnd(-0.4, 0.4) * R.w; PA[1] = R.y0 + R.h; PA[2] = R.z - R.fz * R.d * 0.5;
@@ -571,6 +580,7 @@ export function createBreakdown(scene, renderer, ctx) {
       tickSpawns(); tickGroups();
       sub.update(dt, time);
       tickJets(); tickVents(); tickRacks(); tickDoors(); tickTops(); tickFallers();
+      electric.update(dt, focusPos, s1, s2);
       steam.update(dt); sparks.update(dt);
     },
     dispose() {
