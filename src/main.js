@@ -67,7 +67,10 @@ composer.addPass(new ShaderPass({
 // 4K worth of pixels. The governor steps down when the game's own GPU/CPU time runs long.
 const QUALITY = [[1.5, 4], [1.25, 4], [1, 4], [1, 2], [0.85, 0], [0.7, 0]];
 const MAX_PIXELS = 3840 * 2160;
+// The level a visitor's machine settled on is remembered, so repeat visits start there instead of stuttering down again.
+const Q_KEY = 'vibe-racer-quality';
 let qLevel = 0;
+try { qLevel = Math.min(QUALITY.length - 1, Math.max(0, parseInt(localStorage.getItem(Q_KEY), 10) || 0)); } catch {}
 function applyQuality() {
   const [pr, samples] = QUALITY[qLevel];
   bloom.enabled = samples > 0; // the two lowest levels also drop bloom
@@ -106,7 +109,8 @@ const ema = (avg, v) => (avg ? avg + (v - avg) * 0.05 : v);
 function setQuality(level, ts) {
   if (level > qLevel) qLeftAt[qLevel] = ts; // stepping down: don't come back up to this level for 20 s
   qLevel = level; applyQuality();
-  qSlow = qFast = qGpu = qCpu = qInt = 0; qIgnoreUntil = ts + 2000;
+  try { localStorage.setItem(Q_KEY, level); } catch {}
+  qSlow = qFast = qGpu = qCpu = qInt = 0; qIgnoreUntil = ts + 600; // long enough for the resized targets to settle
 }
 function governQuality(ts, dt, cpuMs) {
   const d = ts - qPrevTs; qPrevTs = ts;
@@ -115,19 +119,19 @@ function governQuality(ts, dt, cpuMs) {
   if (racing && !qWasRacing) qIgnoreUntil = ts + 2000; // shader compiles / track load spikes
   qWasRacing = racing;
   if (!racing || ts < qIgnoreUntil || !(d > 0 && d < 200)) { qSlow = qFast = 0; return; }
-  let slow, fast, upAfter;
+  let slow, fast, upAfter, heavy;
   if (tq) {
     qCpu = ema(qCpu, cpuMs);
     if (gpuMs >= 0) qGpu = ema(qGpu, gpuMs);
     const load = Math.max(qGpu, qCpu);
-    slow = load > 14; fast = load < 6; upAfter = 5;
+    slow = load > 14; fast = load < 6; upAfter = 5; heavy = load > 28;
   } else { // shortcut: no timer query (Firefox) falls back to frame interval, so it can still drift on a jittery display
     qInt = ema(qInt, d);
-    slow = qInt > 18.5 && document.hasFocus(); fast = qInt < 17.5; upAfter = 10;
+    slow = qInt > 18.5 && document.hasFocus(); fast = qInt < 17.5; upAfter = 10; heavy = qInt > 33;
   }
   qSlow = slow ? qSlow + dt : 0;
   qFast = fast ? qFast + dt : 0;
-  if (qSlow > 1 && qLevel < QUALITY.length - 1) setQuality(qLevel + 1, ts);
+  if (qSlow > (heavy ? 0.3 : 1) && qLevel < QUALITY.length - 1) setQuality(qLevel + 1, ts); // far over budget: step down fast
   else if (qFast > upAfter && qLevel > 0 && ts - qLeftAt[qLevel - 1] > 20000) setQuality(qLevel - 1, ts);
 }
 applyQuality();
