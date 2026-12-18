@@ -11,7 +11,9 @@
 //   grid = { first: 9, row: 8, stagger: 4, lat: 4.5 }   start grid distances behind the line
 //   boostPads: [{ d | u, lat }]   d = distance from the line in units, or u = lap fraction
 //   itemRows: [u, ...], itemLanes = [-7.5, -2.5, 2.5, 7.5]
+//   surface?: { ... }          optional cross-section shape, see setSurface below (or call geo.setSurface later)
 // }
+// Route-graph courses (lap-scheduled variants built from shared segments) are built by buildRouteGraph in routes.js.
 import * as THREE from 'three';
 
 export const ROAD_WIDTH = 24;
@@ -23,7 +25,9 @@ function wrapAngle(a) {
   return a;
 }
 
-export const closestResult = () => ({ index: 0, u: 0, lateral: 0, point: new THREE.Vector3(), tangent: new THREE.Vector3(), right: new THREE.Vector3() });
+// ground: surface height at this lateral (= point.y on a flat cross-section); slopeLat / slopeAlong: d ground / d lateral
+// and / d distance from the cross-section shape; groundVy: vertical speed of a moving road section (0 when static).
+export const closestResult = () => ({ index: 0, u: 0, lateral: 0, point: new THREE.Vector3(), tangent: new THREE.Vector3(), right: new THREE.Vector3(), ground: 0, slopeLat: 0, slopeAlong: 0, groundVy: 0 });
 
 export function headingOf(t) { return Math.atan2(t.x, t.z); }
 
@@ -67,7 +71,8 @@ export function buildCenterline(def) {
 
   const WINDOW = 48;
   const FAR2 = 30 * 30;
-  const CEILING = 4; // window search ignores road more than this far above pos: it is an upper floor, not the ground
+  let CEILING = 4; // window search ignores road more than this far above pos: it is an upper floor, not the ground
+  // (setSurface adds how far a bank or moving section can sit below the centerline)
   const VW2 = 4; // full search: vertical distance weighted 2x, so stacked floors resolve to the nearer level
 
   function nearestIndex(px, py, pz, hint) {
@@ -109,8 +114,52 @@ export function buildCenterline(def) {
     if (u >= 1) u -= 1;
     const lateral = (pos.x - point.x) * right.x + (pos.z - point.z) * right.z;
     out.index = i; out.u = u; out.lateral = lateral;
+    if (surf) groundAt(out, ia, fwd >= 0 ? j : i, t);
+    else { out.ground = point.y; out.slopeLat = 0; out.slopeAlong = 0; out.groundVy = 0; }
     return out;
   }
+
+  // ---- cross-section shape (banking, halfpipe profile, moving sections); null = flat, the zero-cost default ----
+  // surface = { bank?(d) -> roll angle in rad (+ = right edge higher), profile?(d, lat) -> dy (halfpipe curve),
+  //             offset?(d, lat, time) -> dy (moving road; time = clock.t, set by makeTrack's update), depth = 0 (how far
+  //             offset can go below the centerline), halfWidth?(d) -> drivable half width (road speed out to it) }
+  // d = distance along this loop from the line (u * length). Callbacks must be cheap and return 0 outside their range.
+  let surf = null, bankTan = null;
+  const clock = { t: 0 };
+  const E_LAT = 0.05, E_D = 0.4, E_T = 1 / 60;
+  function groundAt(out, ia, ib, t) {
+    const lat = out.lateral, d = out.u * length;
+    let y = out.point.y, sl = 0, sa = 0, vy = 0;
+    if (bankTan) { const tb = bankTan[ia] + (bankTan[ib] - bankTan[ia]) * t; y += lat * tb; sl += tb; }
+    const p = surf.profile;
+    if (p) {
+      const v = p(d, lat);
+      if (v) { y += v; sl += (p(d, lat + E_LAT) - p(d, lat - E_LAT)) / (2 * E_LAT); sa += (p(d + E_D, lat) - p(d - E_D, lat)) / (2 * E_D); }
+      else if (p(d + E_D, lat) || p(d - E_D, lat)) sa += (p(d + E_D, lat) - p(d - E_D, lat)) / (2 * E_D);
+    }
+    const o = surf.offset;
+    if (o) {
+      const T = clock.t, v = o(d, lat, T);
+      y += v;
+      vy = (o(d, lat, T + E_T) - o(d, lat, T - E_T)) / (2 * E_T);
+      sa += (o(d + E_D, lat, T) - o(d - E_D, lat, T)) / (2 * E_D);
+      if (v) sl += (o(d, lat + E_LAT, T) - o(d, lat - E_LAT, T)) / (2 * E_LAT);
+    }
+    out.ground = y; out.slopeLat = sl; out.slopeAlong = sa; out.groundVy = vy;
+  }
+  function setSurface(s) {
+    surf = s || null; bankTan = null; CEILING = 4;
+    if (!surf) return;
+    let deep = surf.depth ?? 0;
+    if (surf.bank) {
+      bankTan = new Float64Array(N);
+      for (let i = 0; i < N; i++) { bankTan[i] = Math.tan(surf.bank(i * ds)); deep = Math.max(deep, WALL_LIMIT * Math.abs(bankTan[i])); }
+    }
+    if (surf.halfWidth) for (let i = 0; i < N; i++) { const w = surf.halfWidth(i * ds); if (w) samples[i].roadHalf = w; }
+    CEILING = 4 + deep;
+  }
+  // Static surface height (bank + profile, no moving offset) at sample i and lateral: for road meshes (ribbon).
+  const surfaceY = (i, lat) => (bankTan ? lat * bankTan[i] : 0) + (surf?.profile ? surf.profile(i * ds, lat) : 0);
 
   const at = (dist) => samples[((Math.round(dist / ds) % N) + N) % N];
 
@@ -136,7 +185,10 @@ export function buildCenterline(def) {
     for (const lat of def.itemLanes ?? [-7.5, -2.5, 2.5, 7.5]) itemBoxSpots.push(s.pos.clone().addScaledVector(s.right, lat).setY(s.pos.y + 1.2));
   }
 
-  return { curve, length, N, ds, samples, getClosest, startGrid, boostPads, itemBoxSpots, bridge: def.bridge };
+  const geo = { curve, length, N, ds, samples, getClosest, startGrid, boostPads, itemBoxSpots, bridge: def.bridge, clock, setSurface,
+    get surface() { return surf; }, surfaceY: (i, lat) => (surf ? surfaceY(i, lat) : 0) };
+  if (def.surface) setSurface(def.surface);
+  return geo;
 }
 
 // Sample index range [i0, i1] of the course's bridge deck (def.bridge, lap fractions). Kept here so terrain and tests agree.

@@ -50,10 +50,11 @@ export const TOKEN_SPEED_BONUS = 0.01;
 export const TRACKS = [
   { id: 'localhost', name: 'Localhost Lagoon', desc: 'Sunny coast where every build works on my machine.' },
   { id: 'datacenter', name: 'Cloud Nine Datacenter', desc: 'A tidy server hall. For about one lap.' },
+  { id: 'context', name: 'The Context Window', desc: 'A long chat. It gets shorter every lap.' },
 ];
 
 export const CUPS = [
-  { id: 'hello-world', name: 'Hello World Cup', tracks: ['localhost', 'datacenter'] },
+  { id: 'hello-world', name: 'Hello World Cup', tracks: ['localhost', 'datacenter', 'context'] },
 ];
 
 // Grand Prix points by finishing place (1st..8th).

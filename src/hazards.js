@@ -1,6 +1,7 @@
 // Course hazards: `track.hazards` (optional live array) acting on karts, plus one combined avoidance list for the AI.
 // hazard = { position: Vector3, radius, height = 3, active = true, type: 'spin' | 'push' | 'block' | 'slick' | 'ramp' | 'pit' | 'warn',
-//            dir?: Vector3, strength?, backIndex?, safeLat? }
+//            dir?: Vector3, strength?, backIndex?, safeLat?, segment? }
+//   segment (route-graph courses): only karts whose current route variant drives that segment are affected
 //   spin:  kart.spinOut(1.1); a shielded kart loses the shield instead (shield-block)
 //   push:  sideways shove along `dir` (horizontal) like a steam jet: `strength` (default 18) units/s fading out over
 //          0.4 s, so about strength * 0.2 units (moved directly: grip would scrub a velocity kick within ~0.1 s)
@@ -81,6 +82,7 @@ export function createHazardSystem({ track, karts, bus, items }) {
         if (hz.type !== 'ramp') all.push(hz); // ramps are fair game for the AI
         for (const k of karts) {
           if (k.frozen) continue;
+          if (hz.segment != null && track.routes && !track.route(k).segments.has(hz.segment)) continue;
           const dy = k.position.y - hz.position.y;
           if (dy < -1 || dy > (hz.height ?? 3)) continue;
           const dx = k.position.x - hz.position.x, dz = k.position.z - hz.position.z, d = Math.hypot(dx, dz);

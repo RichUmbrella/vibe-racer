@@ -22,6 +22,9 @@ const TURBO_TIME = [0, 0.6, 1.1, 1.6];
 const TURBO_POWER = [0, 0.8, 0.9, 1.0];
 const HOP_VEL = 2.4, HOP_GRAVITY = 32;  // ~0.09 m, ~0.15 s: a quick tap off the ground
 const SLOPE_GRAVITY = 6.5;
+const BANK_GRAVITY = 12;        // sideways pull down a banked/halfpipe surface (grip holds most of it: ~1 unit/s slip at 45°)
+const SURF_VY = 12;             // cap on the upward speed a surface shape (bank/halfpipe/moving pad) adds: a fast kart over a
+                                // steep pad edge gets a few-unit hop, not a 40-unit flight
 const GRAVITY = 30;             // real jumps: ballistic arc once the road drops away faster than this pulls the kart down
 const STICK = 30;               // extra downforce for the takeoff test only: bumps and polyline kinks don't float the kart
 const JUMP_GAP = 0.3;           // height above the road that turns a float into a real jump (jump/land events, air grip)
@@ -126,6 +129,21 @@ function onSphere(g, R) {
 const BLACK = 0x101018, WHITE = 0xffffff, BLUSH = 0xff8fb3, MOUTH = 0x3b1520, INK = 0x23252c;
 
 // ---- Kart parts -----------------------------------------------------------
+// tone(h, k): k < 0 darkens by |k|, k > 0 mixes k of the way to white (vertex-colour shading for the toy look)
+const tone = (h, k) => { const c = new THREE.Color(h); return k < 0 ? c.multiplyScalar(1 + k) : c.lerp(new THREE.Color(WHITE), k); };
+const box = (x, y, z) => geo(`bx${x}|${y}|${z}`, () => new THREE.BoxGeometry(x, y, z));
+const sph = (w, h) => geo(`usph${w}|${h}`, () => new THREE.SphereGeometry(1, w, h));
+// Lathe profile [radius, axial] revolved around the X axis (wheel axle).
+const lathe = (key, pts, segs) => geo(`lathe${key}`, () => new THREE.LatheGeometry(pts.map(([r, y]) => new THREE.Vector2(r, y)), segs).rotateZ(-Math.PI / 2));
+const _Y = new THREE.Vector3(0, 1, 0), _a = new THREE.Vector3(), _b = new THREE.Vector3();
+// Matrix placing a Y-aligned primitive (capsule, cylinder) between points a and b.
+function span(a, b) {
+  _a.fromArray(a); _b.fromArray(b);
+  const d = _b.clone().sub(_a), mid = _a.clone().add(_b).multiplyScalar(0.5);
+  return new THREE.Matrix4().compose(mid, new THREE.Quaternion().setFromUnitVectors(_Y, d.normalize()), new THREE.Vector3(1, 1, 1));
+}
+const capLo = (r, l) => geo(`capLo${r}|${l}`, () => new THREE.CapsuleGeometry(r, l, 3, 10));
+
 function chassisGeo() {
   // Side profile (shape x = local z, shape y = height) extruded across the kart width.
   const s = new THREE.Shape();
@@ -139,64 +157,161 @@ function chassisGeo() {
   s.quadraticCurveTo(-0.95, 0.68, -1.08, 0.62);
   s.quadraticCurveTo(-1.17, 0.42, -1.08, 0.2);
   const depth = 0.86;
-  const g = new THREE.ExtrudeGeometry(s, { depth, curveSegments: 12, bevelEnabled: true, bevelThickness: 0.1, bevelSize: 0.07, bevelSegments: 5 });
+  const g = new THREE.ExtrudeGeometry(s, { depth, curveSegments: 10, bevelEnabled: true, bevelThickness: 0.1, bevelSize: 0.07, bevelSegments: 4 });
   g.rotateY(-Math.PI / 2);
   g.translate(depth / 2, 0, 0);
   return g;
 }
 
+// Rear wing: a cambered airfoil (blunt leading edge at +z) extruded across the kart.
+function wingGeo() {
+  const s = new THREE.Shape();
+  s.moveTo(0.17, 0);
+  s.quadraticCurveTo(0.17, 0.045, 0.08, 0.045);
+  s.lineTo(-0.17, 0.014);
+  s.lineTo(-0.17, -0.008);
+  s.lineTo(0.08, -0.028);
+  s.quadraticCurveTo(0.17, -0.03, 0.17, 0);
+  const w = 1.42, g = new THREE.ExtrudeGeometry(s, { depth: w, curveSegments: 6, bevelEnabled: true, bevelThickness: 0.012, bevelSize: 0.008, bevelSegments: 2 });
+  g.rotateY(-Math.PI / 2);
+  g.translate(w / 2, 0, 0);
+  return g;
+}
+
+const springGeo = () => geo('spring', () => {
+  const pts = [];
+  for (let i = 0; i <= 32; i++) { const a = (i / 32) * TAU * 4; pts.push(new THREE.Vector3(Math.cos(a) * 0.042, (i / 32) * 0.2 - 0.1, Math.sin(a) * 0.042)); }
+  return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 32, 0.011, 4, false);
+});
+
+// Four-point Gemini-style sparkle (also the Gemini head at full size).
+function sparkleShape(r, k = 0.14) {
+  const c = r * k, s = new THREE.Shape();
+  s.moveTo(0, r);
+  s.quadraticCurveTo(c, c, r, 0); s.quadraticCurveTo(c, -c, 0, -r);
+  s.quadraticCurveTo(-c, -c, -r, 0); s.quadraticCurveTo(-c, c, 0, r);
+  return s;
+}
+const sparkleGeo = () => geo('sparkle', () => new THREE.ExtrudeGeometry(sparkleShape(1, 0.18), { depth: 0.3, curveSegments: 5, bevelEnabled: true, bevelThickness: 0.12, bevelSize: 0.1, bevelSegments: 1 }).translate(0, 0, -0.15));
+
+// Small chrome-ringed hood badge carrying a nod to the driver's head design.
+function hoodBadge(B, ch, m) {
+  const acc = ch.accent, at = (x, y, z, rx = 0, ry = 0, rz = 0, sx = 1, sy = sx, sz = sx) => m.clone().multiply(T(x, y, z, rx, ry, rz, sx, sy, sz));
+  B.add('chrome', torus(0.075, 0.012, TAU, 4, 20), 0xe8ecf2, at(0, 0, 0));
+  B.add('paint', cyl(0.07, 0.018, 20), tone(ch.body, -0.35), at(0, 0, 0, Math.PI / 2));
+  switch (ch.species) {
+    case 'clawd': B.add('paint', rbox(0.07, 0.045, 0.02, 0.012, 1), 0xd97757, at(0, 0, 0.012)); break;
+    case 'gpt': B.add('paint', torus(0.035, 0.011, TAU, 4, 16), WHITE, at(0, 0, 0.012)); break;
+    case 'codex': for (const s of [-1, 1]) B.add('glow', box(0.04, 0.012, 0.01), WHITE, at(-0.012, s * 0.011, 0.012, 0, 0, s * -0.6)); B.add('glow', box(0.03, 0.01, 0.01), WHITE, at(0.025, -0.02, 0.012)); break;
+    case 'gemini': B.add('paint', sparkleGeo(), 0xa8c7fa, at(0, 0, 0.012, 0, 0, 0, 0.045, 0.045, 0.04)); break;
+    case 'grok': B.add('chrome', box(0.012, 0.1, 0.012), WHITE, at(0, 0, 0.012, 0, 0, -0.75)); break;
+    case 'whale': B.add('paint', sph(10, 6), acc, at(0, -0.006, 0.012, 0, 0, 0, 0.022, 0.03, 0.01)); break;
+    case 'lechat': for (const s of [-1, 1]) B.add('paint', box(0.022, 0.022, 0.012), 0xffd800, at(s * 0.022, 0.028, 0.012)); B.add('paint', box(0.07, 0.04, 0.012), 0xff8205, at(0, -0.005, 0.012)); break;
+    case 'copilot': for (const s of [-1, 1]) B.add('chrome', torus(0.02, 0.007, TAU, 4, 12), 0xd9b56a, at(s * 0.024, 0, 0.012)); break;
+    case 'llama': for (const s of [-1, 1]) B.add('paint', capLo(0.01, 0.03), WHITE, at(s * 0.018, 0.012, 0.012, 0, 0, s * -0.3)); break;
+    default: B.add('paint', cyl(0.035, 0.012, 6), acc, at(0, 0, 0.012, Math.PI / 2)); break;
+  }
+}
+
 function bakeChassis(ch) {
   return bake(`chassis|${ch.id}`, (B) => {
-    const body = ch.body, acc = ch.accent;
-    B.add('paint', geo('chassis', chassisGeo), body);
-    B.add('paint', rbox(0.22, 0.05, 0.62, 0.025), acc, T(0, 0.62, 0.55, 0.12));
+    const body = ch.body, acc = ch.accent, trim = 0xe8ecf2, seat = 0x2a2a32;
+    // vertex shading: darker sills, bright shoulders
+    const shaded = grad([tone(body, -0.42), body, tone(body, 0.16)], (x, y) => (y - 0.12) / 0.52);
+    B.add('paint', geo('chassis', chassisGeo), shaded);
+    B.add('paint', rbox(0.22, 0.05, 0.62, 0.025, 2), acc, T(0, 0.62, 0.55, 0.12));
     for (const sx of [-1, 1]) {
-      B.add('paint', rbox(0.34, 0.28, 0.95, 0.12), body, T(sx * 0.6, 0.34, 0));
-      B.add('paint', rbox(0.3, 0.1, 0.22, 0.045), INK, T(sx * 0.62, 0.38, 0.45));
-      B.add('paint', rbox(0.36, 0.06, 0.9, 0.03), acc, T(sx * 0.6, 0.49, 0));
-      B.add('glow', sphere(16, 12), 0xfff4d0, T(sx * 0.3, 0.4, 1.19, 0, 0, 0, 0.075, 0.06, 0.05));
-      B.add('chrome', torus(0.08, 0.018, TAU, 6, 20), 0xe8ecf2, T(sx * 0.3, 0.4, 1.2));
-      B.add('glow', rbox(0.18, 0.07, 0.03, 0.015), 0xff2a3c, T(sx * 0.48, 0.28, -1.285));
+      // side pods: rounded, shaded, accent trim, chrome-slatted vents
+      B.add('paint', rbox(0.34, 0.28, 0.95, 0.12), shaded, T(sx * 0.6, 0.34, 0));
+      B.add('paint', rbox(0.36, 0.06, 0.9, 0.03, 2), acc, T(sx * 0.6, 0.49, 0));
+      B.add('paint', rbox(0.3, 0.1, 0.22, 0.04, 1), INK, T(sx * 0.62, 0.38, 0.45));
+      for (const z of [0.39, 0.45, 0.51]) B.add('chrome', box(0.31, 0.022, 0.024), trim, T(sx * 0.62, 0.388, z));
+      // headlights in chrome bezels, amber corner indicators, tail lights
+      B.add('glow', sph(12, 8), 0xfff4d0, T(sx * 0.3, 0.4, 1.19, 0, 0, 0, 0.075, 0.06, 0.05));
+      B.add('chrome', torus(0.08, 0.018, TAU, 5, 18), trim, T(sx * 0.3, 0.4, 1.2));
+      B.add('glow', rbox(0.1, 0.05, 0.03, 0.012, 1), 0xffa21a, T(sx * 0.53, 0.28, 1.35));
+      B.add('glow', rbox(0.18, 0.07, 0.03, 0.015, 1), 0xff2a3c, T(sx * 0.48, 0.28, -1.285));
+      B.add('glow', rbox(0.06, 0.07, 0.031, 0.015, 1), 0xfff4e8, T(sx * 0.35, 0.28, -1.285));
     }
-    B.add('paint', rbox(1.22, 0.2, 0.24, 0.09), INK, T(0, 0.25, 1.24));
-    B.add('paint', rbox(1.42, 0.18, 0.2, 0.08), INK, T(0, 0.26, -1.18));
-    // engine with chrome intakes and exhausts
-    B.add('paint', rbox(0.62, 0.3, 0.36, 0.09), INK, T(0, 0.72, -0.92));
+    // front: bumper, grille with chrome bars, splitter lip
+    B.add('paint', rbox(1.22, 0.2, 0.24, 0.09, 2), INK, T(0, 0.25, 1.24));
+    B.add('chrome', rbox(1.06, 0.026, 0.1, 0.012, 1), trim, T(0, 0.15, 1.3));
+    B.add('paint', rbox(0.3, 0.13, 0.06, 0.025, 1), INK, T(0, 0.37, 1.215));
+    for (const x of [-0.09, -0.03, 0.03, 0.09]) B.add('chrome', box(0.014, 0.1, 0.02), trim, T(x, 0.37, 1.245));
+    hoodBadge(B, ch, T(0, 0.535, 0.99, -0.55));
+    // rear: bumper and diffuser fins
+    B.add('paint', rbox(1.42, 0.18, 0.2, 0.08, 2), INK, T(0, 0.26, -1.18));
+    for (const x of [-0.27, -0.09, 0.09, 0.27]) B.add('paint', box(0.025, 0.09, 0.2), INK, T(x, 0.15, -1.16));
+    // engine: block, chrome cam cover, cooling fins, velocity stacks, exhausts glowing hot inside
+    B.add('paint', rbox(0.62, 0.3, 0.36, 0.09, 2), INK, T(0, 0.72, -0.92));
+    B.add('chrome', rbox(0.42, 0.04, 0.26, 0.015, 1), trim, T(0, 0.885, -0.92));
     for (const sx of [-1, 1]) {
-      B.add('chrome', cyl(0.07, 0.12, 14, 0.09), 0xe8ecf2, T(sx * 0.15, 0.92, -0.92));
-      B.add('chrome', geo('exhaust', () => new THREE.CylinderGeometry(0.075, 0.09, 0.3, 16, 1, true).rotateX(Math.PI / 2)), 0xe8ecf2, T(sx * 0.35, 0.55, -1.1));
-      B.add('chrome', torus(0.08, 0.016, TAU, 6, 20), 0xe8ecf2, T(sx * 0.35, 0.55, -1.245));
-      B.add('rubber', cyl(0.065, 0.02, 12), 0x0a0a0a, T(sx * 0.35, 0.55, -1.23, Math.PI / 2));
+      for (const y of [0.64, 0.7, 0.76]) B.add('chrome', box(0.04, 0.016, 0.28), trim, T(sx * 0.32, y, -0.92));
+      B.add('chrome', cyl(0.07, 0.12, 14, 0.09), trim, T(sx * 0.15, 0.92, -0.92));
+      B.add('chrome', torus(0.07, 0.012, TAU, 4, 14), trim, T(sx * 0.15, 0.98, -0.92, Math.PI / 2));
+      B.add('rubber', cyl(0.062, 0.006, 12), INK, T(sx * 0.15, 0.978, -0.92));
+      B.add('chrome', geo('exhaust', () => new THREE.CylinderGeometry(0.075, 0.09, 0.3, 16, 1, true).rotateX(Math.PI / 2)), trim, T(sx * 0.35, 0.55, -1.1));
+      B.add('chrome', torus(0.08, 0.016, TAU, 5, 16), trim, T(sx * 0.35, 0.55, -1.245));
+      B.add('glow', cyl(0.066, 0.02, 12), 0x8a3010, T(sx * 0.35, 0.55, -1.225, Math.PI / 2));
     }
-    // rear spoiler: accent wing with a body-colour centre stripe, painted fins, chrome struts
-    B.add('paint', rbox(1.45, 0.07, 0.34, 0.03), acc, T(0, 0.98, -1.12));
-    B.add('paint', rbox(0.3, 0.075, 0.345, 0.03), body, T(0, 0.98, -1.12));
+    // rear wing: accent airfoil, body-colour centre stripe, gurney flap, painted end plates, chrome struts
+    B.add('paint', geo('wing', wingGeo), acc, T(0, 0.98, -1.12, 0.06));
+    B.add('paint', rbox(0.3, 0.075, 0.345, 0.03, 1), body, T(0, 0.98, -1.12, 0.06));
+    B.add('paint', box(1.4, 0.035, 0.014), INK, T(0, 1.0, -1.285));
     for (const sx of [-1, 1]) {
-      B.add('paint', rbox(0.06, 0.34, 0.44, 0.03), body, T(sx * 0.72, 0.9, -1.12));
-      B.add('chrome', cyl(0.03, 0.36, 8), 0xe8ecf2, T(sx * 0.3, 0.8, -1.1));
+      B.add('paint', rbox(0.06, 0.34, 0.44, 0.03, 2), shaded, T(sx * 0.72, 0.9, -1.12));
+      B.add('paint', box(0.064, 0.04, 0.3), acc, T(sx * 0.72, 1.03, -1.12));
+      B.add('chrome', cyl(0.03, 0.36, 8), trim, T(sx * 0.3, 0.8, -1.1));
     }
-    // seat + steering column
-    B.add('rubber', rbox(0.56, 0.12, 0.5, 0.05), 0x2a2a32, T(0, 0.6, -0.35));
-    B.add('rubber', rbox(0.56, 0.55, 0.12, 0.05), 0x2a2a32, T(0, 0.86, -0.62, -0.15));
-    B.add('rubber', cyl(0.03, 0.42, 8), 0x2a2a32, T(0, 0.74, 0.42, -0.857));
+    // suspension: chrome axle stubs, accent coil springs, lower wishbones
+    for (const sx of [-1, 1]) for (const z of [0.85, -0.85]) {
+      B.add('chrome', cyl(0.03, 0.3, 8), trim, T(sx * 0.6, 0.32, z, 0, 0, Math.PI / 2));
+      B.add('paint', springGeo(), acc, T(sx * 0.53, 0.42, z, 0, 0, sx * -0.25));
+      B.add('paint', box(0.26, 0.022, 0.05), INK, T(sx * 0.6, 0.25, z, 0, 0, sx * 0.12));
+    }
+    // bucket seat with bolsters and accent piping
+    B.add('rubber', rbox(0.56, 0.12, 0.5, 0.05, 2), seat, T(0, 0.6, -0.35));
+    B.add('rubber', rbox(0.56, 0.55, 0.12, 0.05, 2), seat, T(0, 0.86, -0.62, -0.15));
+    B.add('paint', rbox(0.5, 0.035, 0.13, 0.015, 1), acc, T(0, 1.13, -0.66, -0.15));
+    for (const sx of [-1, 1]) B.add('rubber', rbox(0.1, 0.42, 0.16, 0.04, 1), seat, T(sx * 0.3, 0.84, -0.56, -0.15, sx * 0.35));
+    // dashboard cowl with two glowing gauges, steering column
+    B.add('paint', rbox(0.46, 0.1, 0.18, 0.045, 2), INK, T(0, 0.66, 0.4, -0.3));
+    for (const sx of [-1, 1]) {
+      B.add('glow', cyl(0.036, 0.012, 14), sx < 0 ? 0x9ff6ff : 0xfff08a, T(sx * 0.13, 0.715, 0.33, -0.93));
+      B.add('chrome', torus(0.042, 0.008, TAU, 4, 14), trim, T(sx * 0.13, 0.718, 0.328, Math.atan2(-0.6, -0.8)));
+    }
+    B.add('rubber', cyl(0.03, 0.42, 8), seat, T(0, 0.74, 0.42, -0.857));
   });
 }
 
+// Beefy toy tyre: rounded lathe profile with an accent sidewall band, chevron tread blocks and raised sidewall lettering.
+const TYRE = [[0.17, -0.168], [0.235, -0.184], [0.262, -0.184], [0.264, -0.184], [0.276, -0.183], [0.278, -0.183], [0.31, -0.168], [0.326, -0.13], [0.33, -0.05],
+  [0.33, 0.05], [0.326, 0.13], [0.31, 0.168], [0.278, 0.183], [0.276, 0.183], [0.264, 0.184], [0.262, 0.184], [0.235, 0.184], [0.17, 0.168]];
 function bakeTire(ch) {
   return bake(`tire|${ch.accent}`, (B) => {
-    // squashed torus = chunky rounded toy tyre, axle along X
-    B.add('rubber', torus(0.235, 0.09, TAU, 14, 36), 0x1b1b1e, T(0, 0, 0, 0, Math.PI / 2, 0, 1, 1, 2));
-    for (let i = 0; i < 16; i++) B.add('rubber', rbox(0.22, 0.05, 0.08, 0.02, 1), 0x1b1b1e, T(0, 0, 0, (i / 16) * TAU).multiply(T(0, 0.315, 0)));
-    for (const sx of [-1, 1]) B.add('rubber', torus(0.232, 0.012, TAU, 6, 36), ch.accent, T(sx * 0.17, 0, 0, 0, Math.PI / 2));
+    const dark = new THREE.Color(0x1b1b1e), acc = new THREE.Color(ch.accent);
+    B.add('rubber', lathe('tyre', TYRE, 30), (x, y, z, out) => { const r = Math.hypot(y, z); out.copy(Math.abs(x) > 0.17 && r > 0.263 && r < 0.277 ? acc : dark); });
+    for (let i = 0; i < 14; i++) for (const s of [-1, 1]) {
+      B.add('rubber', box(0.12, 0.03, 0.075), 0x222226, T(0, 0, 0, ((i + (s > 0 ? 0.5 : 0)) / 14) * TAU).multiply(T(s * 0.072, 0.334, 0, 0, s * 0.35, 0)));
+    }
+    const W = [0.03, 0.02, 0.034, 0.024, 0.03, 0.018];
+    for (const s of [-1, 1]) for (const base of [0, Math.PI]) for (let j = 0; j < 6; j++) {
+      B.add('rubber', box(0.01, 0.026, W[j]), 0xd8dbe2, T(0, 0, 0, base + (j - 2.5) * 0.14).multiply(T(s * 0.183, 0.222, 0)));
+    }
   });
 }
 
+// Deep-dish rim: bright lip, gunmetal dish, five chrome spokes, lug nuts and an accent hub cap per side.
+const RIM = [[0.198, -0.19], [0.222, -0.184], [0.218, -0.172], [0.19, -0.165], [0.166, -0.15], [0.166, 0.15], [0.19, 0.165], [0.218, 0.172], [0.222, 0.184], [0.198, 0.19]];
 function bakeRim(ch) {
   return bake(`rim|${ch.accent}`, (B) => {
-    B.add('chrome', cyl(0.16, 0.3, 20), 0xe8ecf2, T(0, 0, 0, 0, 0, Math.PI / 2));
+    B.add('chrome', lathe('rim', RIM, 22), 0xf2f4f8);
+    B.add('chrome', cyl(0.168, 0.25, 22), 0x50566a, T(0, 0, 0, 0, 0, Math.PI / 2));
     for (const sx of [-1, 1]) {
-      for (let i = 0; i < 5; i++) B.add('chrome', rbox(0.03, 0.24, 0.05, 0.012, 1), 0xf4f6fa, T(0, 0, 0, (i / 5) * TAU).multiply(T(sx * 0.155, 0.06, 0)));
-      B.add('chrome', sphere(16, 12), ch.accent, T(sx * 0.16, 0, 0, 0, 0, 0, 0.035, 0.065, 0.065));
+      for (let i = 0; i < 5; i++) B.add('chrome', box(0.026, 0.15, 0.04), 0xf4f6fa, T(0, 0, 0, (i / 5) * TAU).multiply(T(sx * 0.14, 0.1, 0, 0.35)));
+      B.add('chrome', cyl(0.055, 0.04, 14), 0xe8ecf2, T(sx * 0.15, 0, 0, 0, 0, Math.PI / 2));
+      for (let i = 0; i < 5; i++) B.add('chrome', cyl(0.011, 0.02, 6), 0x9aa0aa, T(0, 0, 0, (i / 5 + 0.1) * TAU).multiply(T(sx * 0.172, 0.04, 0, 0, 0, Math.PI / 2)));
+      B.add('chrome', sph(12, 8), ch.accent, T(sx * 0.172, 0, 0, 0, 0, 0, 0.026, 0.032, 0.032));
     }
   });
 }
@@ -220,25 +335,61 @@ function plateMaterial(ch) {
     return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.3, metalness: 0.05 });
   });
 }
+// Number plates front and rear plus side-pod roundels: one geometry, one draw.
+const plateGeo = () => geo('plateGeo4', () => mergeGeometries([
+  new THREE.PlaneGeometry(0.34, 0.17).applyMatrix4(T(0, 0.25, 1.366)),
+  new THREE.PlaneGeometry(0.3, 0.15).applyMatrix4(T(0, 0.26, -1.286, 0, Math.PI, 0)),
+  ...[-1, 1].map((s) => new THREE.PlaneGeometry(0.2, 0.1).applyMatrix4(T(s * 0.772, 0.34, -0.1, 0, s * Math.PI / 2, 0))),
+]));
 
 // ---- Driver mascots -----------------------------------------------------------
 // Every head is ~0.9 wide, centred on the head group origin, face toward +Z.
 // Eyes are baked relative to eyeY so blinking is a scale.y on their own group.
 const sphereZ = (rx, ry, rz, cy = 0, cz = 0) => (x, y) => cz + rz * Math.sqrt(Math.max(0, 1 - (x / rx) ** 2 - ((y - cy) / ry) ** 2));
 
+// Open "D" grin (unit radius, flat top) and a tongue that sits inside it.
+const grinGeo = () => geo('grin', () => { const s = new THREE.Shape(); s.moveTo(-1, 0); s.absarc(0, 0, 1, Math.PI, TAU, false); s.closePath(); return new THREE.ExtrudeGeometry(s, { depth: 0.02, curveSegments: 12, bevelEnabled: false }); });
+const tongueGeo = () => geo('tongue', () => new THREE.ExtrudeGeometry(new THREE.Shape().absarc(0, -0.58, 0.4, 0, TAU, false), { depth: 0.02, curveSegments: 8, bevelEnabled: false }));
+
+// Eyes (iris-tinted lower half, two highlights, slanted upper lids), brows, blush and mouth placed on surface zAt(x, y).
 function face(H, E, zAt, o = {}) {
-  const { ey = 0.04, ex = 0.15, ew = 0.07, eh = 0.1, by = -0.08, bx = 0.26, my = -0.1, mouth = true, blush = true, eyeColor = BLACK, eyeCls = 'vinyl', dots = true } = o;
+  const { ey = 0.04, ex = 0.15, ew = 0.07, eh = 0.1, by = -0.08, bx = 0.26, my = -0.1, mw = 0.055, mouth = 'grin', blush = true, eyeColor = BLACK, eyeCls = 'vinyl', dots = true,
+    iris = null, lid = null, brows = INK, browTilt = 0.2 } = o;
+  const base = new THREE.Color(eyeColor), irisC = iris === null ? null : new THREE.Color(iris);
+  const eyeCol = irisC ? (x, y, z, out) => out.copy(base).lerp(irisC, clamp((-y / eh - 0.05) / 0.8, 0, 1) * 0.85) : eyeColor;
   for (const s of [-1, 1]) {
     const x = s * ex, z = zAt(x, ey), ry = Math.atan2(x, Math.max(z, 0.05)) * 0.8;
-    E.add(eyeCls, sphere(), eyeColor, T(x, 0, z - 0.012, 0, ry, 0, ew, eh, 0.05));
-    if (dots) E.add('glow', sphere(12, 8), WHITE, T(x - ew * 0.32, eh * 0.38, z + 0.03, 0, ry, 0, ew * 0.3, ew * 0.3, 0.018));
-    if (blush) { const bxx = s * bx, bz = zAt(bxx, by); H.add('plush', sphere(16, 12), BLUSH, T(bxx, by, bz - 0.012, 0, Math.atan2(bxx, Math.max(bz, 0.05)), 0, 0.065, 0.036, 0.02)); }
+    E.add(eyeCls, sph(20, 14), eyeCol, T(x, 0, z - 0.012, 0, ry, 0, ew, eh, 0.05));
+    if (dots) {
+      E.add('glow', sph(10, 6), WHITE, T(x - ew * 0.32, eh * 0.22, z + 0.03, 0, ry, 0, ew * 0.3, ew * 0.3, 0.018));
+      E.add('glow', sph(10, 6), WHITE, T(x + ew * 0.3, -eh * 0.45, z + 0.028, 0, ry, 0, ew * 0.14, ew * 0.14, 0.012));
+    }
+    // upper lid in skin colour, outer corner raised: a focused "race face" that still blinks with the eye
+    if (lid !== null) E.add('vinyl', sph(16, 8), lid, T(x, eh * 0.98, z - 0.006, 0, ry, s * 0.22, ew * 1.12, eh * 0.46, 0.058));
+    if (brows !== false) {
+      const yb = ey + eh + 0.055, zb = zAt(x, yb);
+      B_brow(H, brows, T(x, yb, zb - 0.004, Math.atan2(-yb, Math.max(zb, 0.05)) * 0.7, ry, Math.PI / 2 - 0.75 + s * browTilt));
+    }
+    if (blush) { const bxx = s * bx, bz = zAt(bxx, by); H.add('plush', sph(12, 8), BLUSH, T(bxx, by, bz - 0.012, 0, Math.atan2(bxx, Math.max(bz, 0.05)), 0, 0.065, 0.036, 0.02)); }
   }
-  if (mouth) H.add('vinyl', torus(0.05, 0.012, Math.PI, 6, 14), MOUTH, T(0, my + 0.05, zAt(0, my) - 0.004, 0, 0, Math.PI));
+  if (mouth) {
+    const mz = zAt(0, my), rx = Math.atan2(-my, Math.max(mz, 0.05)) * 0.9;
+    if (mouth === 'grin') {
+      const m = T(0, my, mz - 0.012, rx, 0, 0);
+      H.add('vinyl', grinGeo(), MOUTH, m.clone().multiply(T(0, 0, 0, 0, 0, 0, mw, mw * 0.85, 1)));
+      H.add('vinyl', tongueGeo(), 0xff6f8a, m.clone().multiply(T(0, 0, 0.006, 0, 0, 0, mw, mw * 0.85, 1)));
+      H.add('vinyl', box(1, 1, 1), WHITE, m.clone().multiply(T(0, -mw * 0.1, 0.014, 0, 0, 0, mw * 1.5, mw * 0.2, 0.012)));
+    } else if (mouth === 'cat') {
+      for (const s of [-1, 1]) H.add('vinyl', torus(0.026, 0.008, Math.PI, 4, 10), MOUTH, T(s * 0.026, my + 0.02, mz - 0.002, rx, 0, Math.PI));
+    } else {
+      H.add('vinyl', torus(0.05, 0.012, Math.PI, 6, 14), MOUTH, T(0, my + 0.05, mz - 0.004, 0, 0, Math.PI));
+    }
+  }
   return ey;
 }
+function B_brow(H, color, m) { H.add('vinyl', torus(0.055, 0.012, 1.5, 4, 10), color, m); }
 
-function blossomGeo() {
+function blossomGeo(segs = 56, radial = 6) {
   // OpenAI-style blossom: six rounded loops in a hexagonal knot (~0.86 across before scaling).
   const loops = [];
   const L = 0.12, r = 0.1, pts = [];
@@ -250,7 +401,7 @@ function blossomGeo() {
     const a = (i / 6) * TAU, rot = a + Math.PI / 2 + 0.5, d = 0.17;
     const cx = Math.cos(a) * d, cy = Math.sin(a) * d, cr = Math.cos(rot), sr = Math.sin(rot);
     const curve = new THREE.CatmullRomCurve3(pts.map(([x, y]) => new THREE.Vector3(cx + x * cr - y * sr, cy + x * sr + y * cr, (i % 2) * 0.012)), true, 'centripetal');
-    loops.push(new THREE.TubeGeometry(curve, 72, 0.028, 8, true));
+    loops.push(new THREE.TubeGeometry(curve, segs, 0.028, radial, true));
   }
   return mergeGeometries(loops);
 }
@@ -268,9 +419,12 @@ function starShape(points, rOut, rIn, rot = 0) {
 function promptGlyph(B, cx, cy, z, flip = false) {
   // ">" chevron; the "_" cursor is a separate animated mesh
   const ry = flip ? Math.PI : 0, f = flip ? -1 : 1;
-  B.add('glow', rbox(0.15, 0.045, 0.03, 0.015), WHITE, T(f * cx, cy + 0.042, z, 0, ry, -0.6));
-  B.add('glow', rbox(0.15, 0.045, 0.03, 0.015), WHITE, T(f * cx, cy - 0.042, z, 0, ry, 0.6));
+  B.add('glow', rbox(0.15, 0.045, 0.03, 0.015, 2), WHITE, T(f * cx, cy + 0.042, z, 0, ry, -0.6));
+  B.add('glow', rbox(0.15, 0.045, 0.03, 0.015, 2), WHITE, T(f * cx, cy - 0.042, z, 0, ry, 0.6));
 }
+
+// Top-lit vertical gradient for a head of half-height h centred at cy.
+const headShade = (c, h = 0.45, cy = 0, lo = -0.3, hi = 0.18) => grad([tone(c, lo), c, tone(c, hi)], (x, y) => (y - cy + h) / (2 * h));
 
 function designHead(ch) {
   const H = new Baker(), E = new Baker(), extras = {};
@@ -279,72 +433,79 @@ function designHead(ch) {
   switch (ch.species) {
     case 'clawd': {
       // Anthropic's Clawd: wide terracotta block, black rectangle eyes, arm nubs, four stubby legs
-      const C = 0xd97757;
-      H.add('vinyl', rbox(0.92, 0.6, 0.6, 0.14), C, T(0, 0.04, 0));
+      const C = 0xd97757, shade = headShade(C, 0.3, 0.04, -0.28, 0.14);
+      H.add('vinyl', rbox(0.92, 0.6, 0.6, 0.14), shade, T(0, 0.04, 0));
       for (const s of [-1, 1]) {
-        H.add('vinyl', rbox(0.17, 0.15, 0.24, 0.05), C, T(s * 0.52, -0.02, 0));
-        for (const sz of [-1, 1]) H.add('vinyl', rbox(0.13, 0.24, 0.13, 0.04), C, T(s * 0.24, -0.32, sz * 0.15));
-        E.add('vinyl', rbox(0.085, 0.16, 0.04, 0.02), BLACK, T(s * 0.17, 0, 0.3));
-        E.add('glow', sphere(12, 8), WHITE, T(s * 0.17 - 0.016, 0.045, 0.32, 0, 0, 0, 0.018, 0.018, 0.01));
-        H.add('plush', rbox(0.1, 0.045, 0.02, 0.012), BLUSH, T(s * 0.3, -0.1, 0.3));
+        H.add('vinyl', rbox(0.17, 0.15, 0.24, 0.05, 2), shade, T(s * 0.52, -0.02, 0));
+        for (const sz of [-1, 1]) H.add('vinyl', rbox(0.13, 0.24, 0.13, 0.04, 2), tone(C, -0.22), T(s * 0.24, -0.32, sz * 0.15));
+        E.add('vinyl', rbox(0.085, 0.16, 0.04, 0.02, 2), grad([0x3a1c14, BLACK], (x, y) => y / 0.08 + 0.6), T(s * 0.17, 0, 0.3));
+        E.add('glow', sph(10, 6), WHITE, T(s * 0.17 - 0.016, 0.045, 0.32, 0, 0, 0, 0.018, 0.018, 0.01));
+        E.add('glow', sph(10, 6), WHITE, T(s * 0.17 + 0.014, -0.05, 0.32, 0, 0, 0, 0.009, 0.009, 0.008));
+        H.add('plush', rbox(0.1, 0.045, 0.02, 0.012, 1), BLUSH, T(s * 0.3, -0.1, 0.3));
       }
       eyeY = 0.1;
       break;
     }
     case 'gpt': {
       const R = 0.45, zAt = sphereZ(R, R * 0.96, R * 0.96);
-      H.add('vinyl', sphere(), body, T(0, 0, 0, 0, 0, 0, R, R * 0.96, R * 0.96));
-      const bl = geo('blossom', blossomGeo);
-      H.add('vinyl', onSphere(bl.clone().scale(0.56, 0.56, 1), 0.435), WHITE, T(0, 0.03, 0, 0.1, Math.PI, 0));
-      H.add('vinyl', onSphere(bl.clone().scale(0.24, 0.24, 1), 0.437), WHITE, T(0, 0, 0, -0.62, 0, 0));
-      eyeY = face(H, E, zAt, { ey: -0.02, ex: 0.15, by: -0.13, my: -0.15 });
+      H.add('vinyl', sph(32, 24), headShade(body), T(0, 0, 0, 0, 0, 0, R, R * 0.96, R * 0.96));
+      H.add('vinyl', onSphere(geo('blossom', () => blossomGeo()).clone().scale(0.56, 0.56, 1), 0.435), WHITE, T(0, 0.03, 0, 0.1, Math.PI, 0));
+      H.add('vinyl', onSphere(geo('blossomS', () => blossomGeo(36, 5)).clone().scale(0.24, 0.24, 1), 0.437), WHITE, T(0, 0, 0, -0.62, 0, 0));
+      eyeY = face(H, E, zAt, { ey: -0.02, ex: 0.15, by: -0.13, my: -0.17, iris: tone(body, 0.35), lid: tone(body, 0.05) });
       break;
     }
     case 'codex': {
-      // terminal monitor-cloud with a glowing ">_" face and small headphones
+      // terminal monitor-cloud with a glowing ">_" face, headset with a mic boom
       const D = 0x2c2d36;
-      H.add('vinyl', rbox(0.9, 0.7, 0.62, 0.24), D, T(0, 0.02, 0));
-      for (const x of [-0.2, 0.18]) H.add('vinyl', sphere(), D, T(x, 0.3, -0.06, 0, 0, 0, 0.22, 0.16, 0.24));
-      H.add('vinyl', rbox(0.72, 0.5, 0.06, 0.06), 0x0b0c11, T(0, 0.02, 0.3));
+      H.add('vinyl', rbox(0.9, 0.7, 0.62, 0.24), headShade(D, 0.35, 0.02, -0.35, 0.22), T(0, 0.02, 0));
+      for (const x of [-0.2, 0.18]) H.add('vinyl', sph(24, 16), tone(D, 0.12), T(x, 0.3, -0.06, 0, 0, 0, 0.22, 0.16, 0.24));
+      H.add('vinyl', rbox(0.72, 0.5, 0.06, 0.06), grad([0x07080c, 0x1d2638], (x, y) => (y + 0.23) / 0.5), T(0, 0.02, 0.3));
+      H.add('chrome', rbox(0.76, 0.54, 0.04, 0.07, 2), 0x6a6e7c, T(0, 0.02, 0.29));
       promptGlyph(H, -0.12, 0.05, 0.335);
-      extras.cursor = bake(`cursor`, (B) => B.add('glow', rbox(0.14, 0.045, 0.03, 0.015), WHITE, T(0.07, -0.03, 0.335)));
-      for (const s of [-1, 1]) H.add('plush', sphere(16, 12), BLUSH, T(s * 0.26, -0.15, 0.335, 0, 0, 0, 0.055, 0.03, 0.012));
+      extras.cursor = bake(`cursor`, (B) => B.add('glow', rbox(0.14, 0.045, 0.03, 0.015, 2), WHITE, T(0.07, -0.03, 0.335)));
+      H.add('glow', sph(10, 6), 0x3dff9a, T(0.3, -0.2, 0.33, 0, 0, 0, 0.014, 0.014, 0.01));
+      for (const s of [-1, 1]) H.add('plush', sph(12, 8), BLUSH, T(s * 0.26, -0.15, 0.335, 0, 0, 0, 0.055, 0.03, 0.012));
       // back badge so it reads from the chase camera
       promptGlyph(H, -0.08, 0.04, -0.315, true);
-      H.add('glow', rbox(0.12, 0.04, 0.02, 0.012), WHITE, T(-0.05, -0.04, -0.315));
-      H.add('vinyl', torus(0.47, 0.032, Math.PI, 10, 40), 0xe6e6ee, T(0, 0.02, -0.02));
+      H.add('glow', rbox(0.12, 0.04, 0.02, 0.012, 1), WHITE, T(-0.05, -0.04, -0.315));
+      H.add('vinyl', torus(0.47, 0.032, Math.PI, 8, 32), 0xe6e6ee, T(0, 0.02, -0.02));
+      H.add('plush', torus(0.47, 0.04, 1.2, 6, 12), 0x3a3a46, T(0, 0.02, -0.02, 0, 0, Math.PI / 2 - 0.6));
       for (const s of [-1, 1]) {
         H.add('vinyl', cyl(0.13, 0.1, 24), WHITE, T(s * 0.49, 0.02, -0.02, 0, 0, Math.PI / 2));
+        H.add('chrome', torus(0.13, 0.014, TAU, 4, 24), acc, T(s * 0.545, 0.02, -0.02, 0, Math.PI / 2, 0));
         H.add('plush', cyl(0.1, 0.04, 20), 0x3a3a46, T(s * 0.44, 0.02, -0.02, 0, 0, Math.PI / 2));
       }
+      // mic boom from the right cup round to the mouth
+      H.add('chrome', capLo(0.012, 0.3), 0x3a3a46, span([0.5, -0.04, 0.04], [0.36, -0.2, 0.3]));
+      H.add('vinyl', sph(10, 8), 0x3a3a46, T(0.34, -0.21, 0.32, 0, 0, 0, 0.035));
       break;
     }
     case 'gemini': {
-      const r = 0.48, c = r * 0.14, s = new THREE.Shape();
-      s.moveTo(0, r);
-      s.quadraticCurveTo(c, c, r, 0); s.quadraticCurveTo(c, -c, 0, -r);
-      s.quadraticCurveTo(-c, -c, -r, 0); s.quadraticCurveTo(-c, c, 0, r);
-      const star = geo('geminiStar', () => new THREE.ExtrudeGeometry(s, { depth: 0.24, curveSegments: 20, bevelEnabled: true, bevelThickness: 0.08, bevelSize: 0.06, bevelSegments: 5 }).translate(0, 0, -0.12));
+      const star = geo('geminiStar', () => new THREE.ExtrudeGeometry(sparkleShape(0.48), { depth: 0.24, curveSegments: 20, bevelEnabled: true, bevelThickness: 0.08, bevelSize: 0.06, bevelSegments: 5 }).translate(0, 0, -0.12));
       H.add('vinyl', star, grad([0x3c7cf4, 0x4f8ff7, 0x9b72cb, 0xd96570], (x, y) => 0.5 - (y * 0.75 - x * 0.45)), T(0, 0.05, 0));
-      eyeY = face(H, E, () => 0.2, { ey: 0.09, ex: 0.075, ew: 0.05, eh: 0.072, bx: 0.15, by: 0.02, my: -0.02 });
+      // twin sparkles orbiting the head
+      H.add('vinyl', sparkleGeo(), 0xa8c7fa, T(0.36, 0.42, 0.04, 0, 0, 0.2, 0.09));
+      H.add('vinyl', sparkleGeo(), 0xf6b8d0, T(-0.4, 0.36, -0.02, 0, 0, -0.25, 0.06));
+      eyeY = face(H, E, () => 0.2, { ey: 0.09, ex: 0.075, ew: 0.05, eh: 0.072, bx: 0.15, by: 0.02, my: -0.035, mw: 0.035, iris: 0x7fb0ff, brows: false });
       break;
     }
     case 'grok': {
       const R = 0.44, zAt = sphereZ(R, R, R);
-      H.add('vinyl', sphere(), 0x141414, T(0, 0, 0, 0, 0, 0, R));
-      H.add('vinyl', geo('grokRing', () => new THREE.TorusGeometry(0.55, 0.04, 12, 72).rotateY(Math.PI / 2)), 0xf2f2f2, T(0, 0, 0, 0, 0, -0.75));
-      eyeY = face(H, E, zAt, { ey: 0.04, ex: 0.18, ew: 0.07, eh: 0.095, eyeColor: 0xd8f0ff, eyeCls: 'glow', dots: false, mouth: false, by: -0.1, bx: 0.27 });
+      H.add('vinyl', sph(32, 24), grad([0x050505, 0x141414, 0x34343c], (x, y) => (y + R) / (2 * R)), T(0, 0, 0, 0, 0, 0, R));
+      H.add('chrome', geo('grokRing', () => new THREE.TorusGeometry(0.55, 0.04, 10, 64).rotateY(Math.PI / 2)), 0xf2f2f2, T(0, 0, 0, 0, 0, -0.75));
+      H.add('chrome', sph(12, 8), 0xd8f0ff, T(0.266, 0.285, -0.39, 0, 0, 0, 0.05));
+      eyeY = face(H, E, zAt, { ey: 0.04, ex: 0.18, ew: 0.07, eh: 0.095, eyeColor: 0xd8f0ff, eyeCls: 'glow', dots: false, mouth: false, by: -0.1, bx: 0.27, lid: 0x141414, brows: 0x9aa0aa, browTilt: 0.32 });
       break;
     }
     case 'llama': {
-      const FUR = 0xf4ece0, zAt = sphereZ(0.36, 0.31, 0.34, 0.14, 0.04);
-      H.add('plush', capsule(0.15, 0.3), FUR, T(0, -0.22, -0.04));
-      H.add('plush', sphere(), FUR, T(0, 0.14, 0.04, 0, 0, 0, 0.36, 0.31, 0.34));
-      H.add('plush', sphere(), 0xfff9f0, T(0, 0.03, 0.3, 0, 0, 0, 0.19, 0.13, 0.15));
-      for (const s of [-1, 1]) H.add('vinyl', sphere(12, 8), 0x5a3a3a, T(s * 0.045, 0.08, 0.44, 0, 0, 0, 0.022, 0.016, 0.012));
-      for (const [x, y, z, r] of [[0, 0.46, 0.08, 0.1], [-0.1, 0.43, 0.02, 0.09], [0.1, 0.43, 0.02, 0.09], [0, 0.44, -0.08, 0.09], [-0.06, 0.4, 0.16, 0.07], [0.06, 0.4, 0.16, 0.07]]) H.add('plush', sphere(16, 12), FUR, T(x, y, z, 0, 0, 0, r));
+      const FUR = 0xf4ece0, zAt = sphereZ(0.36, 0.31, 0.34, 0.14, 0.04), fur = headShade(FUR, 0.6, -0.05, -0.16, 0.1);
+      H.add('plush', capLo(0.15, 0.3), fur, T(0, -0.22, -0.04));
+      H.add('plush', sph(28, 20), fur, T(0, 0.14, 0.04, 0, 0, 0, 0.36, 0.31, 0.34));
+      H.add('plush', sph(20, 14), 0xfff9f0, T(0, 0.03, 0.3, 0, 0, 0, 0.19, 0.13, 0.15));
+      for (const s of [-1, 1]) H.add('vinyl', sph(10, 6), 0x5a3a3a, T(s * 0.045, 0.08, 0.44, 0, 0, 0, 0.022, 0.016, 0.012));
+      for (const [x, y, z, r] of [[0, 0.46, 0.08, 0.1], [-0.1, 0.43, 0.02, 0.09], [0.1, 0.43, 0.02, 0.09], [0, 0.44, -0.08, 0.09], [-0.06, 0.4, 0.16, 0.07], [0.06, 0.4, 0.16, 0.07]]) H.add('plush', sph(14, 10), FUR, T(x, y, z, 0, 0, 0, r));
       const banana = geo('banana', () => {
-        const g = new THREE.CapsuleGeometry(0.06, 0.26, 6, 12), p = g.attributes.position;
+        const g = new THREE.CapsuleGeometry(0.06, 0.26, 5, 10), p = g.attributes.position;
         for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) - 3 * p.getY(i) ** 2 * (1 - 0.35 * Math.abs(p.getY(i)) / 0.19));
         g.computeVertexNormals();
         return g;
@@ -354,29 +515,34 @@ function designHead(ch) {
         H.add('plush', banana, FUR, T(s * 0.24, 0.47, -0.02, 0, ry, -0.5));
         H.add('plush', banana, 0xffb8c8, T(s * 0.245, 0.47, 0.02, 0, ry, -0.5, 0.6, 0.85, 0.6));
       }
-      H.add('vinyl', torus(0.17, 0.065, TAU, 12, 28), 0x0866ff, T(0, -0.3, -0.03, Math.PI / 2));
-      H.add('vinyl', rbox(0.13, 0.28, 0.05, 0.025), 0x0866ff, T(0.09, -0.44, -0.2, 0.25, 0, -0.15));
-      eyeY = face(H, E, zAt, { ey: 0.22, ex: 0.14, ew: 0.06, eh: 0.085, by: 0.1, bx: 0.23, my: 0.0 });
+      // knitted Meta-blue scarf: striped loop, a dangling tail with fringe
+      const b1 = new THREE.Color(0x0866ff), b2 = new THREE.Color(0x5aa6ff);
+      H.add('plush', torus(0.17, 0.065, TAU, 10, 28), (x, y, z, out) => out.copy(Math.floor(((Math.atan2(z + 0.03, x) + Math.PI) / TAU) * 14) % 2 ? b1 : b2), T(0, -0.3, -0.03, Math.PI / 2));
+      H.add('plush', rbox(0.13, 0.28, 0.05, 0.025, 2), (x, y, z, out) => out.copy(Math.floor((y + 1) * 14) % 2 ? b1 : b2), T(0.09, -0.44, -0.2, 0.25, 0, -0.15));
+      for (let i = 0; i < 4; i++) H.add('plush', cyl(0.012, 0.06, 5), 0x0866ff, T(0.04 + i * 0.033, -0.6 + i * 0.005, -0.24, 0.25, 0, -0.15));
+      eyeY = face(H, E, zAt, { ey: 0.22, ex: 0.14, ew: 0.06, eh: 0.085, by: 0.1, bx: 0.23, my: -0.035, mw: 0.035, mouth: 'smile', iris: 0x8a5a3a, lid: FUR, brows: 0x8a6a50, browTilt: -0.1 });
       break;
     }
     case 'whale': {
       const B = 0x4d6bfe, zAt = sphereZ(0.46, 0.4, 0.5);
-      const belly = new THREE.Color(WHITE), blue = new THREE.Color(B);
-      H.add('vinyl', sphere(36, 24), (x, y, z, out) => out.lerpColors(belly, blue, clamp((y + 0.16 - 0.25 * z) / 0.05 + 0.5, 0, 1)), T(0, 0, 0, 0, 0, 0, 0.46, 0.4, 0.5));
-      for (const s of [-1, 1]) H.add('vinyl', sphere(16, 12), B, T(s * 0.42, -0.16, 0.08, 0, 0, s * -0.5, 0.11, 0.035, 0.08));
+      const belly = new THREE.Color(0xf4f8ff), blue = new THREE.Color(B), top = tone(B, 0.2), deep = tone(B, -0.2);
+      H.add('vinyl', sph(40, 28), (x, y, z, out) => { out.lerpColors(deep, top, clamp((y + 0.1) / 0.5, 0, 1)); out.lerp(belly, clamp((-(y + 0.16 - 0.25 * z)) / 0.05 + 0.5, 0, 1)); }, T(0, 0, 0, 0, 0, 0, 0.46, 0.4, 0.5));
+      for (const s of [-1, 1]) H.add('vinyl', sph(16, 10), blue, T(s * 0.42, -0.16, 0.08, 0, 0, s * -0.5, 0.11, 0.035, 0.08));
+      // spout fountain: a stem and a spray of droplets fading to white
       H.add('vinyl', cyl(0.03, 0.12, 10), 0x8fd6ff, T(0, 0.44, 0.04));
-      for (const [x, y, z, r] of [[0, 0.54, 0.04, 0.06], [-0.08, 0.5, 0.04, 0.05], [0.08, 0.5, 0.04, 0.05], [0, 0.5, -0.04, 0.045]]) H.add('vinyl', sphere(16, 12), 0x9fdcff, T(x, y, z, 0, 0, 0, r));
+      const spray = grad([0x8fd6ff, 0xe8f8ff], (x, y) => (y - 0.45) / 0.14);
+      for (const [x, y, z, r] of [[0, 0.56, 0.04, 0.06], [-0.08, 0.52, 0.04, 0.05], [0.08, 0.52, 0.04, 0.05], [0, 0.52, -0.05, 0.045], [0, 0.52, 0.12, 0.04], [-0.15, 0.47, 0.07, 0.032], [0.15, 0.47, 0.07, 0.032]]) H.add('vinyl', sph(12, 8), spray, T(x, y, z, 0, 0, 0, r));
       extras.tail = bake('whaleTail', (T2) => {
-        T2.add('vinyl', sphere(16, 12), B, T(0, 0.04, -0.08, 0.4, 0, 0, 0.11, 0.1, 0.18));
-        for (const s of [-1, 1]) T2.add('vinyl', sphere(16, 12), B, T(s * 0.13, 0.16, -0.2, 0.5, 0, s * 0.35, 0.18, 0.04, 0.1));
+        T2.add('vinyl', sph(16, 12), B, T(0, 0.04, -0.08, 0.4, 0, 0, 0.11, 0.1, 0.18));
+        for (const s of [-1, 1]) T2.add('vinyl', sph(16, 12), B, T(s * 0.13, 0.16, -0.2, 0.5, 0, s * 0.35, 0.18, 0.04, 0.1));
       });
       extras.tailPos = [0, 0.02, -0.42];
-      eyeY = face(H, E, zAt, { ey: 0.04, ex: 0.17, by: -0.06, bx: 0.28, my: -0.09 });
+      eyeY = face(H, E, zAt, { ey: 0.04, ex: 0.17, by: -0.06, bx: 0.28, my: -0.11, mw: 0.06, iris: 0x7d9bff, lid: B, brows: false });
       break;
     }
     case 'lechat': {
-      // Le Chat in voxels: 6x4x4 bevelled cubes (hidden interior skipped) + pixel ears, Mistral stripes
-      const S = 0.15, cube = rbox(S * 1.01, S * 1.01, S * 1.01, 0.02, 2);
+      // Le Chat in voxels: 6x4x4 chamfered cubes (hidden interior skipped) + pixel ears, Mistral stripes, a stepped tail
+      const S = 0.15, cube = rbox(S * 1.01, S * 1.01, S * 1.01, 0.022, 1);
       const rows = [0xfa520f, 0xff8205, 0xffaf00, 0xffd800, 0xffd800, 0xffe14d];
       const cells = new Set();
       for (let i = 0; i < 6; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) cells.add(`${i},${j},${k}`);
@@ -386,15 +552,18 @@ function designHead(ch) {
       for (const key of cells) {
         const [i, j, k] = key.split(',').map(Number);
         if (has(i - 1, j, k) && has(i + 1, j, k) && has(i, j - 1, k) && has(i, j + 1, k) && has(i, j, k - 1) && has(i, j, k + 1)) continue;
-        H.add('vinyl', cube, rows[j], T((i - 2.5) * S, (j - 1.75) * S, (k - 1.5) * S));
+        const innerEar = j === 4 && k === 2 && (i === 1 || i === 4);
+        H.add('vinyl', cube, innerEar ? 0xff9fb8 : rows[j], T((i - 2.5) * S, (j - 1.75) * S, (k - 1.5) * S));
       }
-      H.add('vinyl', rbox(0.07, 0.05, 0.03, 0.015), 0xd9416a, T(0, -0.1, 0.305));
-      eyeY = face(H, E, () => 0.31, { ey: 0.0, ex: 0.16, ew: 0.065, eh: 0.09, by: -0.13, bx: 0.3, my: -0.15 });
+      for (const [y, z] of [[-0.26, -0.375], [-0.15, -0.46], [-0.04, -0.5]]) H.add('vinyl', rbox(0.1, 0.1, 0.1, 0.02, 1), 0xff8205, T(0.26, y, z));
+      H.add('vinyl', rbox(0.07, 0.05, 0.03, 0.015, 1), 0xd9416a, T(0, -0.1, 0.305));
+      for (const s of [-1, 1]) for (const a of [-0.18, 0, 0.18]) H.add('vinyl', box(0.17, 0.012, 0.012), INK, T(s * 0.36, -0.12 + a * 0.2, 0.312, 0, 0, s * a));
+      eyeY = face(H, E, () => 0.31, { ey: 0.0, ex: 0.16, ew: 0.065, eh: 0.09, by: -0.13, bx: 0.3, my: -0.15, mouth: 'cat', iris: 0x3a2a10, lid: 0xffd800, brows: false });
       break;
     }
     case 'copilot': {
       const blob = geo('blob', () => {
-        const g = new THREE.SphereGeometry(1, 36, 26), p = g.attributes.position;
+        const g = new THREE.SphereGeometry(1, 34, 24), p = g.attributes.position;
         for (let i = 0; i < p.count; i++) {
           const x = p.getX(i), y = p.getY(i), z = p.getZ(i), k = 1 + 0.05 * Math.sin(3 * x + 1) * Math.cos(2.5 * y) + 0.03 * Math.sin(4 * z);
           p.setXYZ(i, x * k, (y < 0 ? y * 0.85 : y) * k, z * k);
@@ -404,29 +573,52 @@ function designHead(ch) {
       });
       const zAt = sphereZ(0.47, 0.42, 0.44);
       H.add('vinyl', blob, grad([0x2bd9c4, 0x0078d4, 0x8a4bd8, 0xff8a3d], (x, y) => 0.5 - y * 1.0 + x * 0.55), T(0, 0, 0, 0, 0, 0, 0.47, 0.44, 0.44));
-      // aviator goggles pushed up on the forehead
-      H.add('vinyl', torus(0.44, 0.028, TAU, 8, 48), 0x6b4428, T(0, 0.17, -0.01, Math.PI / 2 - 0.12, 0, 0, 1, 0.93, 1));
+      // aviator goggles pushed up on the forehead, with buckle and lens glints
+      H.add('vinyl', torus(0.44, 0.028, TAU, 6, 44), 0x6b4428, T(0, 0.17, -0.01, Math.PI / 2 - 0.12, 0, 0, 1, 0.93, 1));
       for (const s of [-1, 1]) {
         const x = s * 0.13, y = 0.21, z = zAt(x, y) + 0.03, rx = -Math.atan2(y, z), ry = Math.atan2(x, z);
-        H.add('chrome', torus(0.085, 0.024, TAU, 8, 24), 0xd9b56a, T(x, y, z, rx, ry, 0));
-        H.add('vinyl', sphere(), 0x63d4ff, T(x, y, z - 0.005, rx, ry, 0, 0.08, 0.08, 0.035));
+        H.add('chrome', torus(0.085, 0.024, TAU, 6, 22), 0xd9b56a, T(x, y, z, rx, ry, 0));
+        H.add('vinyl', sph(20, 12), grad([0x1f9bd8, 0x9ae8ff], (px, py) => (py - 0.13) / 0.16), T(x, y, z - 0.005, rx, ry, 0, 0.08, 0.08, 0.035));
+        H.add('glow', box(1, 1, 1), WHITE, T(x, y, z, rx, ry, 0).multiply(T(-0.025, 0.025, 0.03, 0, 0, 0.7, 0.05, 0.012, 0.004)));
       }
-      H.add('chrome', rbox(0.08, 0.03, 0.03, 0.012), 0xd9b56a, T(0, 0.22, zAt(0, 0.22) + 0.03, -0.45));
-      eyeY = face(H, E, zAt, { ey: -0.02, ex: 0.15, by: -0.12, bx: 0.27, my: -0.14 });
+      H.add('chrome', rbox(0.08, 0.03, 0.03, 0.012, 1), 0xd9b56a, T(0, 0.22, zAt(0, 0.22) + 0.03, -0.45));
+      eyeY = face(H, E, zAt, { ey: -0.02, ex: 0.15, by: -0.12, bx: 0.27, my: -0.16, iris: 0x3fd0ff, lid: 0x1a8ad6, brows: false });
       break;
     }
     case 'qwen':
     default: {
       const R = 0.45, zAt = sphereZ(R, R * 0.95, R * 0.95);
-      H.add('vinyl', sphere(), body, T(0, 0, 0, 0, 0, 0, R, R * 0.95, R * 0.95));
-      const crest = geo('qwenCrest', () => new THREE.ExtrudeGeometry(starShape(6, 0.24, 0.14), { depth: 0.07, curveSegments: 4, bevelEnabled: true, bevelThickness: 0.035, bevelSize: 0.03, bevelSegments: 4 }).translate(0, 0, -0.035));
+      H.add('vinyl', sph(32, 24), grad([tone(0x34d1bf, -0.1), body, tone(body, 0.22)], (x, y) => (y + 0.5) / 0.95), T(0, 0, 0, 0, 0, 0, R, R * 0.95, R * 0.95));
+      const crest = geo('qwenCrest', () => new THREE.ExtrudeGeometry(starShape(6, 0.24, 0.14), { depth: 0.07, curveSegments: 4, bevelEnabled: true, bevelThickness: 0.035, bevelSize: 0.03, bevelSegments: 3 }).translate(0, 0, -0.035));
       H.add('vinyl', crest, grad([0x7a52f0, 0x615ced, 0x34d1bf], (x, y) => (y - 0.3) / 0.45), T(0, 0.5, -0.02));
+      H.add('chrome', sph(12, 8), acc, T(0, 0.5, 0.06, 0, 0, 0, 0.055, 0.055, 0.035));
       H.add('vinyl', cyl(0.11, 0.05, 6), grad([0x615ced, 0x34d1bf], (x, y) => (y + 0.06) / 0.2), T(0, 0.06, -0.42, Math.PI / 2, 0, 0));
-      eyeY = face(H, E, zAt, { ey: 0.0, ex: 0.15, by: -0.11, bx: 0.27, my: -0.13 });
+      eyeY = face(H, E, zAt, { ey: 0.0, ex: 0.15, by: -0.11, bx: 0.27, my: -0.15, iris: 0x34d1bf, lid: tone(body, 0.1) });
       break;
     }
   }
   return { head: H.geos(), eyes: E.geos(), eyeY, extras };
+}
+
+// Stubby arms reaching from the mascot to white gloves on the wheel's grips (driver space: seat top at y = 0).
+const ARM = { clawd: 0xd97757, codex: 0x2c2d36, gemini: 0x5b8cf6, grok: 0x2a2a2e, llama: 0xf4ece0, whale: 0x4d6bfe, lechat: 0xff8205, copilot: 0x0f9bd7 };
+const SHOULDER = { clawd: [0.5, 0.36, 0.05], llama: [0.13, 0.2, 0.1], gemini: [0.2, 0.42, 0.05] };
+function bakeArms(ch) {
+  return bake(`arms|${ch.id}`, (B) => {
+    const skin = ARM[ch.species] ?? ch.body, cuff = (ch.accent & 0xffffff) > 0xe0e0e0 || ch.accent === 0xf5e6d3 ? ch.body : ch.accent;
+    const [sx0, sy0, sz0] = SHOULDER[ch.species] ?? [0.34, 0.17, 0.12];
+    for (const s of [-1, 1]) {
+      const sh = [s * sx0, sy0, sz0], el = [s * 0.33, 0.12, 0.42], hand = [s * 0.139, 0.3, 0.64];
+      for (const [a, b] of [[sh, el], [el, hand]]) {
+        const l = Math.round(Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) * 100) / 100;
+        B.add('vinyl', capLo(0.05, l), headShade(skin, 0.3, 0.2, -0.25, 0.1), span(a, b));
+      }
+      const fore = span(el, hand);
+      B.add('vinyl', torus(0.052, 0.02, TAU, 5, 14), cuff, fore.clone().multiply(T(0, 0.17, 0, Math.PI / 2)));
+      B.add('vinyl', sph(14, 10), 0xf8f8fa, T(hand[0], hand[1], hand[2], 0, 0, 0, 0.075, 0.062, 0.08));
+      B.add('vinyl', sph(10, 6), 0xf8f8fa, T(hand[0] - s * 0.035, hand[1] + 0.045, hand[2] - 0.01, 0, 0, 0, 0.032, 0.028, 0.035));
+    }
+  });
 }
 
 // ---- Kart model -----------------------------------------------------------
@@ -520,7 +712,10 @@ export class Kart {
     this.mesh = new THREE.Group();
     this.mesh.name = `kart-${character.id || character.name}`;
     this.position = this.mesh.position;
-    this.model = buildModel(character);
+    { // model building draws three.js uuids from Math.random: give it its own stream so model edits don't shift race RNG
+      const real = Math.random; let q = 1; Math.random = () => (q = (q * 48271) % 2147483647) / 2147483647;
+      try { this.model = buildModel(character); } finally { Math.random = real; }
+    }
     this.mesh.add(this.model.root);
 
     this.velocity = new THREE.Vector3();
@@ -551,6 +746,8 @@ export class Kart {
     this.stallTime = 0;
     this.airborne = false; this._hopY = 0; this._hopV = 0; this._hopWindow = 0; this._landT = 10; this._landAmp = 0.06; this._hopping = false;
     this.vy = 0; this._grade = 0; this._grounded = true; this._flying = false; this._airT = 0; this._safeIndex = -1;
+    this.route = 0; // route variant index (race.js keeps it on the kart's lap; track.route(kart) reads it)
+    this._slopeLat = 0; this._sGrade = 0; this._gVy = 0; this._gLat = 0; this._roll = 0; this._rollT = 0; // banked / moving road surface
     this.invulnTime = 0; this.mesh.visible = true; this._visSlope = 0;
     this.scrambleTime = 0; this.sudoTime = 0; this.autoTime = 0; // item effects: Prompt Injection, sudo, Autocomplete
     this.onRoad = true;
@@ -598,6 +795,7 @@ export class Kart {
   }
 
   respawn(track) {
+    track = track.route?.(this) ?? track;
     const S = track.samples;
     const i = this._safeIndex >= 0 && this._safeIndex < S.length ? this._safeIndex : track.getClosest(this.position).index;
     const s = S[i];
@@ -609,6 +807,7 @@ export class Kart {
     this._hopping = false; this._hopY = 0; this._hopV = 0;
     this._grounded = true; this._flying = false; this.airborne = false; this._airT = 0; this._grade = 0;
     this.trackIndex = i;
+    if (track.surfaced) { this.position.y = track.getClosest(this.position, i, _closest).ground; this._slopeLat = this._sGrade = this._gVy = this._gLat = 0; }
     this.invulnTime = RESPAWN_INVULN;
     bus.emit('respawn', { kart: this });
   }
@@ -642,6 +841,7 @@ export class Kart {
   }
 
   update(dt, track) {
+    track = track?.route?.(this) ?? track; // the route variant of this kart's lap
     this._time += dt;
     const inp = this.input;
     if (this.frozen) {
@@ -759,6 +959,7 @@ export class Kart {
     }
     if (vF > top) vF = top + (vF - top) * Math.exp(-(this.onRoad ? 1.6 : 3.5) * h);
     if (!this._flying) vF -= SLOPE_GRAVITY * this.slope * h;
+    if (this._gLat && !this._flying) vR -= BANK_GRAVITY * this._gLat * h; // downhill pull across a banked surface
 
     // lateral grip; part of the scrubbed lateral speed is returned forward so drifts keep momentum
     let grip = spun ? SPIN_GRIP : this.airborne ? AIR_GRIP : this.isDrifting ? DRIFT_GRIP : this.onRoad ? ROAD_GRIP : OFFROAD_GRIP;
@@ -778,7 +979,7 @@ export class Kart {
     if (!track) return;
     let c = track.getClosest(this.position, this.trackIndex >= 0 ? this.trackIndex : undefined, _closest);
     // recovery: far under or beside the road (wrong level, thrown out) or stuck in the air
-    if (!this.frozen && (c.point.y - this.position.y > RESPAWN_BELOW || Math.abs(c.lateral) > RESPAWN_SIDE || this._airT > MAX_AIR_TIME)) {
+    if (!this.frozen && (c.ground - this.position.y > RESPAWN_BELOW || Math.abs(c.lateral) > RESPAWN_SIDE || this._airT > MAX_AIR_TIME)) {
       this.respawn(track);
       c = track.getClosest(this.position, this.trackIndex, _closest);
     }
@@ -805,9 +1006,10 @@ export class Kart {
           bus.emit('wall-hit', { kart: this, strength });
         }
       }
+      if (track.surfaced) c = track.getClosest(this.position, c.index, _closest); // ground height at the clamped lateral
     }
     this.lateral = lat;
-    this.onRoad = Math.abs(lat) <= track.width / 2;
+    this.onRoad = Math.abs(lat) <= (track.samples?.[c.index]?.roadHalf ?? track.width / 2);
     this._vertical(c, dt, track.samples?.[c.index]?.curvature ?? 0);
     if (this._grounded && this.onRoad && !this.frozen) this._safeIndex = c.index;
 
@@ -818,6 +1020,14 @@ export class Kart {
       const dx = b.x - a.x, dz = b.z - a.z, ds = Math.hypot(dx, dz) || 1;
       const alongFwd = (Math.sin(this.heading) * dx + Math.cos(this.heading) * dz) / ds;
       this.slope = clamp(((b.y - a.y) / ds) * alongFwd, -0.2, 0.2);
+    }
+    if (c.slopeLat || c.slopeAlong || this._gLat || this._rollT) {
+      // surface gradient (bank / halfpipe / moving section) along the kart's forward and right directions
+      const sh = Math.sin(this.heading), ch = Math.cos(this.heading);
+      const gx = c.right.x * c.slopeLat + c.tangent.x * c.slopeAlong, gz = c.right.z * c.slopeLat + c.tangent.z * c.slopeAlong;
+      if (S && S.length > 4) this.slope = clamp(this.slope + gx * sh + gz * ch, -0.2, 0.2);
+      this._gLat = this._grounded ? clamp(-gx * ch + gz * sh, -1.2, 1.2) : 0; // + = ground rises to the driver's right
+      this._rollT = this._flying ? 0 : -Math.atan(-gx * ch + gz * sh);
     }
 
     if (!this.frozen && this._padCd <= 0 && track.boostPads) {
@@ -837,21 +1047,23 @@ export class Kart {
   // Vertical motion. On the ground the kart rides the road and vy is the motion along the slope; when the road
   // falls away faster than GRAVITY would pull the kart down (ramp lip, drop to a lower floor) it flies ballistically.
   _vertical(c, dt, curvature) {
-    const g = c.point.y, t = c.tangent, th = Math.hypot(t.x, t.z) || 1;
+    const g = c.ground, t = c.tangent, th = Math.hypot(t.x, t.z) || 1;
     const along = (this.velocity.x * t.x + this.velocity.z * t.z) / th;
     // rise per unit of along-track speed; the ground under the kart moves along the centerline faster on the
-    // inside of a bend (flat road cross-section)
-    const grade = (t.y / th) / Math.max(0.3, 1 - curvature * c.lateral);
-    const roadVy = grade * along;
-    if (this.frozen) { this.position.y = g; this.vy = 0; this._grounded = true; this._grade = grade; }
+    // inside of a bend. Banked / halfpipe / moving surfaces add the lateral slope and the road's own vertical speed.
+    const den = Math.max(0.3, 1 - curvature * c.lateral);
+    const grade = (t.y / th) / den, sGrade = c.slopeAlong / den;
+    const vLat = c.slopeLat || this._slopeLat ? this.velocity.x * c.right.x + this.velocity.z * c.right.z : 0;
+    const roadVy = grade * along + Math.min(SURF_VY, sGrade * along + c.slopeLat * vLat + c.groundVy);
+    if (this.frozen) { this.position.y = g; this.vy = 0; this._grounded = true; this._grade = grade; this._sGrade = sGrade; this._slopeLat = c.slopeLat; this._gVy = c.groundVy; }
     else if (this._grounded) {
       // last frame's grade at this frame's speed: only a change of slope (not of speed) can lift the kart off
-      const vLaunch = this._grade * along;
+      const vLaunch = this._grade * along + Math.min(SURF_VY, this._sGrade * along + this._slopeLat * vLat + this._gVy);
       if (g < this.position.y + vLaunch * dt - 0.5 * (GRAVITY + STICK) * dt * dt) {
         this._grounded = false; this._airT = 0;
         this.position.y += vLaunch * dt - 0.5 * GRAVITY * dt * dt;
         this.vy = vLaunch - GRAVITY * dt;
-      } else { this.position.y = g; this.vy = roadVy; this._grade = grade; }
+      } else { this.position.y = g; this.vy = roadVy; this._grade = grade; this._sGrade = sGrade; this._slopeLat = c.slopeLat; this._gVy = c.groundVy; }
     } else {
       this.position.y += this.vy * dt - 0.5 * GRAVITY * dt * dt;
       this.vy -= GRAVITY * dt;
@@ -863,7 +1075,7 @@ export class Kart {
           bus.emit('land', { kart: this, strength });
         }
         this._grounded = true; this._flying = false; this._airT = 0;
-        this.position.y = g; this.vy = roadVy; this._grade = grade;
+        this.position.y = g; this.vy = roadVy; this._grade = grade; this._sGrade = sGrade; this._slopeLat = c.slopeLat; this._gVy = c.groundVy;
       } else if (!this._flying && this.position.y - g > JUMP_GAP) {
         this._flying = true;
         bus.emit('jump', { kart: this });
@@ -896,7 +1108,8 @@ export class Kart {
     // in the air the nose follows the arc; filtered so slope changes never snap
     const slopeVis = this._flying ? clamp(this.vy / Math.max(4, Math.abs(this.speed)), -0.7, 0.7) : this.slope;
     this._visSlope = lerp(this._visSlope, slopeVis, k(20));
-    m.root.rotation.set(-Math.atan(this._visSlope) + this._pitch, -this._driftYaw, this._lean);
+    if (this._rollT || this._roll) this._roll = Math.abs(this._rollT - this._roll) < 1e-4 ? this._rollT : lerp(this._roll, this._rollT, k(12)); // banked road
+    m.root.rotation.set(-Math.atan(this._visSlope) + this._pitch, -this._driftYaw, this._lean + this._roll);
 
     // squash on landing, stretch in the air
     let sq = 0;

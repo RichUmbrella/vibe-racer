@@ -7,16 +7,18 @@ import { SUNNY_COVE } from './themes.js';
 import { asphaltTexture, curbTexture, shoulderTexture, stoneTexture, checkerTexture, bannerTexture } from './textures.js';
 
 // Ribbon along samples [i0, i0 + count] (wrapping). strips: polylines of [lateral, dy, u] ordered so that
-// across × forward is the outward face normal. v = distance along / vScale.
+// across × forward is the outward face normal. v = distance along / vScale. Follows a banked/halfpipe surface
+// (geo.surface, static part) so walls and kerbs sit on the raised edge.
 export function ribbon(geo, i0, count, strips, vScale) {
   const { samples: S, N, ds } = geo;
+  const sy = geo.surface ? geo.surfaceY : null;
   const pos = [], uv = [], idx = [];
   for (const strip of strips) {
     const P = strip.length, base = pos.length / 3;
     for (let r = 0; r <= count; r++) {
       const s = S[(i0 + r) % N], v = ((i0 + r) * ds) / vScale;
       for (const [lat, dy, u] of strip) {
-        pos.push(s.pos.x + s.right.x * lat, s.pos.y + dy, s.pos.z + s.right.z * lat);
+        pos.push(s.pos.x + s.right.x * lat, sy ? s.pos.y + dy + sy((i0 + r) % N, lat) : s.pos.y + dy, s.pos.z + s.right.z * lat);
         uv.push(u, v);
       }
     }
@@ -213,20 +215,34 @@ export function buildRoad(scene, renderer, geo, bridge, theme = SUNNY_COVE) {
 
 // The CONTRACT track object for geo = buildCenterline(def). `added` = scene children the course created (removed and
 // freed by dispose). opts: update(dt, time, focusPos, stage), dispose() (extra cleanup), hazards (live array, optional).
+// Route-graph courses (geo from buildRouteGraph): `routes` = one view per variant ({ curve, length, N, samples,
+// getClosest, width, wallLimit, isOnRoad, startGrid, boostPads, variant, segments: Set, ranges }), `route(kart)` = the
+// view of the kart's lap (kart.route, kept by race.js), `routeForLap(lap)` = variant index, `graph` = the definition.
+// Single-route courses: `route()` returns the track itself, `routeForLap()` 0 and `routes` is undefined.
 export function makeTrack(scene, geo, added, { update = () => {}, dispose = () => {}, hazards = [] } = {}) {
-  return {
+  const isOnRoad = (lateral) => Math.abs(lateral) <= ROAD_WIDTH / 2;
+  const routes = geo.routes?.map((g) => ({ curve: g.curve, length: g.length, N: g.N, width: ROAD_WIDTH, wallLimit: WALL_LIMIT,
+    samples: g.samples, getClosest: g.getClosest, isOnRoad, startGrid: g.startGrid, boostPads: g.boostPads, variant: g.variant,
+    segments: g.segmentSet, ranges: g.ranges, geo: g, surfaced: !!g.surface }));
+  const timed = (geo.routes ?? [geo]).filter((g) => g.surface?.offset); // moving road sections read the race clock
+  const track = {
     curve: geo.curve,
     length: geo.length,
     width: ROAD_WIDTH,
     wallLimit: WALL_LIMIT,
     samples: geo.samples,
     getClosest: geo.getClosest, // fresh objects every call unless an `out` from closestResult() is passed
-    isOnRoad: (lateral) => Math.abs(lateral) <= ROAD_WIDTH / 2,
+    isOnRoad,
     startGrid: geo.startGrid,
     itemBoxSpots: geo.itemBoxSpots,
     boostPads: geo.boostPads,
+    surfaced: !!geo.surface,
     hazards,
-    update,
+    routes,
+    graph: geo.graph,
+    route: routes ? (k) => routes[k.route | 0] ?? routes[0] : () => track,
+    routeForLap: routes ? geo.routeForLap : () => 0,
+    update: timed.length ? (dt, time, focusPos, stage) => { for (const g of timed) g.clock.t = time; update(dt, time, focusPos, stage); } : update,
     // Removes and frees everything the course added: meshes, lights (+ shadow maps), textures, environment, background, fog.
     dispose() {
       const textures = new Set(), materials = new Set(), geometries = new Set();
@@ -250,4 +266,5 @@ export function makeTrack(scene, geo, added, { update = () => {}, dispose = () =
       dispose();
     },
   };
+  return track;
 }

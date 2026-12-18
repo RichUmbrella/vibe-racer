@@ -4,6 +4,7 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { MAX_TOKENS } from './data.js';
 import { closestResult } from './world/centerline.js';
+import { followRoute, routeState } from './world/routes.js';
 
 const ITEM_IDS = ['turbo', 'bolt', 'seeker', 'slick', 'shield', 'storm', 'forkbomb', 'hallucination', 'injection', 'firewall', 'blocker', 'sudo', 'autocomplete', 'cachehit', 'gc'];
 const PICK_DIST = 2.2, ROULETTE = 1.4, BOX_RESPAWN = 3, BOX_SHATTER = 0.18, BOX_POP = 0.45;
@@ -29,6 +30,15 @@ const HUE_GLSL = /* glsl */`vec3 hue(float h){ return clamp(abs(mod(h*6.0+vec3(0
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _e = new THREE.Euler(), _s = new THREE.Vector3();
 const _p = new THREE.Vector3(), _d = new THREE.Vector3(), _d2 = new THREE.Vector3();
 const ZERO_M = new THREE.Matrix4().makeScale(0, 0, 0);
+// three's uuids draw from Math.random, which the seeded regression race (tools/test/localhost_regression.mjs) replays.
+// Detailed meshes build from many temporary objects, so they run on a private generator and then draw exactly `burn`
+// values (what the original single-object build used) to leave the race's random sequence untouched.
+let isoSeed = 0x2545f491;
+function isolated(burn, build) {
+  const real = Math.random;
+  Math.random = () => (isoSeed = (Math.imul(isoSeed, 1664525) + 1013904223) >>> 0) / 4294967296;
+  try { return build(); } finally { Math.random = real; for (let i = 0; i < burn; i++) real(); }
+}
 const _cSeek = closestResult(), _cGround = closestResult(), _cSwarm = closestResult();
 
 export function createItemSystem({ scene, track, karts, bus }) {
@@ -42,8 +52,9 @@ export function createItemSystem({ scene, track, karts, bus }) {
 
   // ---------- item boxes: "usage reset" pickups: a glass terminal window (window dots, refilling usage meter) around a spinning refresh arrow ----------
   const spots = track.itemBoxSpots || [];
+  const viewOf = (k) => (track.route ? track.route(k) : track); // the route variant of k's lap (kart.trackIndex indexes it)
   const nBox = spots.length;
-  const shellGeo = keep(new RoundedBoxGeometry(1.5, 1.5, 1.5, 3, 0.2));
+  const shellGeo = keep(isolated(8, () => new RoundedBoxGeometry(1.5, 1.5, 1.5, 5, 0.3)));
   const boxAttr = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, nBox) * 2), 2);
   boxAttr.setUsage(THREE.DynamicDrawUsage);
   shellGeo.setAttribute('aBox', boxAttr);
@@ -60,14 +71,23 @@ export function createItemSystem({ scene, track, karts, bus }) {
       }`,
     fragmentShader: /* glsl */`
       uniform float uTime; varying vec3 vN; varying vec3 vView; varying vec3 vLocal; varying vec3 vLN; varying vec2 vBox;
+      ${HUE_GLSL}
       void main(){
         vec3 n = normalize(vN); if (!gl_FrontFacing) n = -n;
-        float fr = pow(max(1.0 - abs(dot(n, normalize(vView))), 0.0), 2.0);
+        vec3 v = normalize(vView);
+        float fr = pow(max(1.0 - abs(dot(n, v)), 0.0), 2.0);
         vec3 a = abs(vLN);
         vec2 uv = (a.x > a.y && a.x > a.z ? vLocal.zy : (a.y > a.z ? vLocal.xz : vLocal.xy)) / 0.75; // -1..1 across the face
         float edge = smoothstep(0.84, 0.97, max(abs(uv.x), abs(uv.y)));
-        vec3 col = vec3(0.05, 0.08, 0.16) + vec3(0.4, 0.8, 1.6) * fr + vec3(0.6, 1.4, 2.4) * edge;  // dark glass, cool rim
-        float alpha = 0.28 + 0.6 * fr + 0.6 * edge;
+        float bev = 1.0 - smoothstep(0.9, 0.995, max(a.x, max(a.y, a.z)));                         // the rounded bevels catch light
+        vec3 irid = hue(fr * 0.9 + dot(vLocal, vec3(0.35, 0.5, 0.25)) + uTime * 0.08 + vBox.x);      // soap-film tint at grazing angles
+        vec3 col = mix(vec3(0.03, 0.06, 0.15), vec3(0.1, 0.2, 0.38), uv.y * 0.5 + 0.5);             // deep glass, lighter toward the top
+        col += mix(vec3(0.4, 0.8, 1.6), irid * 1.8, 0.4) * fr + vec3(0.6, 1.4, 2.4) * edge + vec3(1.5, 1.9, 2.5) * bev * (0.5 + 0.7 * fr);
+        float spec = pow(max(dot(reflect(-v, n), normalize(vec3(0.35, 1.0, 0.25))), 0.0), 48.0);   // sun glint
+        float sweep = fract(uTime * 0.3 + vBox.x * 0.21) * 5.0 - 2.0;                               // a glint band that slides across every face
+        float glint = exp(-pow((uv.x + uv.y) * 0.5 - sweep, 2.0) * 50.0);
+        col += vec3(3.0, 3.0, 2.8) * spec + vec3(1.8, 2.0, 2.2) * glint * 0.7;
+        float alpha = 0.26 + 0.6 * fr + 0.6 * edge + 0.45 * bev + spec + 0.4 * glint;
         if (a.y < max(a.x, a.z)) { // side faces: window chrome
           float bar = step(0.6, uv.y) * step(uv.y, 0.86) * step(abs(uv.x), 0.86);
           col = mix(col, vec3(0.16, 0.18, 0.28), bar * 0.85); alpha = max(alpha, bar * 0.85);
@@ -89,7 +109,11 @@ export function createItemSystem({ scene, track, karts, bus }) {
       }`,
   }));
   const shells = add(new THREE.InstancedMesh(shellGeo, shellMat, Math.max(1, nBox)));
-  const coreGeo = keep(mergeGeometries([new THREE.TorusGeometry(0.4, 0.09, 8, 28, Math.PI * 1.5), new THREE.ConeGeometry(0.21, 0.32, 12).rotateZ(-Math.PI / 2).translate(0.08, -0.4, 0)]));
+  const coreGeo = keep(isolated(12, () => mergeGeometries([ // refresh glyph: a chunky 3/4 ring with a rounded tail and a fat arrowhead
+    new THREE.TorusGeometry(0.4, 0.105, 14, 44, Math.PI * 1.5),
+    new THREE.SphereGeometry(0.105, 14, 10).translate(0.4, 0, 0),
+    new THREE.ConeGeometry(0.25, 0.38, 20).rotateZ(-Math.PI / 2).translate(0.1, -0.4, 0),
+  ])));
   const coreAttr = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, nBox)), 1);
   coreGeo.setAttribute('aPhase', coreAttr);
   const coreMat = keep(new THREE.ShaderMaterial({
@@ -163,28 +187,57 @@ export function createItemSystem({ scene, track, karts, bus }) {
     let i = Math.floor(NS * (0.06 + 0.88 * (line + Math.random() * 0.5) / 10)); // stay off the start grid
     for (let tries = 0; tries < 8 && nearBox(i); tries++) i = (i + Math.round(24 / segLen)) % NS;
     const n = 3 + (line % 3), lat = (Math.random() * 2 - 1) * 6;
+    if (smp[i].shared === false) continue; // route-graph course: only on segments every lap drives
     for (let j = 0; j < n; j++) {
       const s = smp[(i + Math.round((j * 5) / segLen)) % NS];
       tokenSpots.push(s.pos.clone().addScaledVector(s.right, lat).setY(s.pos.y + 1.1));
     }
   }
+  for (const p of track.tokenSpots ?? []) tokenSpots.push(p.clone()); // optional course hook: hand-placed token lines
   const SCATTER_N = 24, TOKEN_R = 2, TOKEN_RESPAWN = 10, SCATTER_LIFE = 6;
-  const tokenTex = keep((() => {
-    const c = document.createElement('canvas'); c.width = c.height = 128;
+  // face art and a matching height map: sunburst field, inner ring and embossed "{ }"
+  const coinCanvas = (bump) => {
+    const c = document.createElement('canvas'); c.width = c.height = 256;
     const g = c.getContext('2d');
-    const gr = g.createRadialGradient(46, 40, 6, 64, 64, 64);
-    gr.addColorStop(0, '#fff6c2'); gr.addColorStop(0.45, '#ffcf3a'); gr.addColorStop(1, '#c98a00');
-    g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
-    g.lineWidth = 7; g.strokeStyle = '#a86f00'; g.beginPath(); g.arc(64, 64, 52, 0, Math.PI * 2); g.stroke();
-    g.font = 'bold 54px ui-monospace, Menlo, Consolas, monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
-    g.fillStyle = '#8a5a00'; g.fillText('{ }', 66, 68);
-    g.fillStyle = '#fffbe0'; g.fillText('{ }', 63, 64);
-    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
-    return t;
-  })());
-  const tokenGeo = keep(new THREE.CylinderGeometry(0.62, 0.62, 0.16, 32).rotateX(Math.PI / 2));
-  const rimMat = keep(new THREE.MeshStandardMaterial({ color: 0xffc21a, metalness: 1, roughness: 0.22, emissive: 0x6a4300, emissiveIntensity: 0.6 }));
-  const faceMat = keep(new THREE.MeshStandardMaterial({ map: tokenTex, metalness: 0.85, roughness: 0.25, emissive: 0xffffff, emissiveMap: tokenTex, emissiveIntensity: 0.35 }));
+    if (bump) { g.fillStyle = '#000'; g.fillRect(0, 0, 256, 256); } else {
+      const gr = g.createRadialGradient(92, 80, 10, 128, 128, 130);
+      gr.addColorStop(0, '#fff8cc'); gr.addColorStop(0.4, '#ffd23a'); gr.addColorStop(1, '#c08000');
+      g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+    }
+    for (let k = 0; k < 24; k++) { // sunburst rays
+      g.fillStyle = bump ? (k % 2 ? '#202020' : '#000') : (k % 2 ? 'rgba(255,240,170,0.28)' : 'rgba(150,90,0,0.18)');
+      g.beginPath(); g.moveTo(128, 128); g.arc(128, 128, 104, (k / 24) * Math.PI * 2, ((k + 1) / 24) * Math.PI * 2); g.fill();
+    }
+    g.lineWidth = 9; g.strokeStyle = bump ? '#9a9a9a' : '#a86f00'; g.beginPath(); g.arc(128, 128, 106, 0, Math.PI * 2); g.stroke();
+    g.font = 'bold 112px ui-monospace, Menlo, Consolas, monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    if (bump) { g.fillStyle = '#fff'; g.fillText('{ }', 128, 132); } else {
+      g.fillStyle = '#7a4a00'; g.fillText('{ }', 133, 139);   // emboss: shadow down-right, highlight up-left, face on top
+      g.fillStyle = '#fffbe8'; g.fillText('{ }', 124, 127);
+      g.fillStyle = '#ffd84a'; g.fillText('{ }', 128, 132);
+    }
+    const t = new THREE.CanvasTexture(c); t.colorSpace = bump ? THREE.NoColorSpace : THREE.SRGBColorSpace; t.anisotropy = 4;
+    return keep(t);
+  };
+  const [tokenTex, tokenBump] = isolated(8, () => [coinCanvas(false), coinCanvas(true)]);
+  // bevelled coin round the z axis: reeded edge + raised lip (rim material), two slightly domed faces (face material)
+  const tokenGeo = keep(isolated(4, () => {
+    const prof = [[0.46, -0.045], [0.5, -0.1], [0.575, -0.1], [0.62, -0.062], [0.62, 0.062], [0.575, 0.1], [0.5, 0.1], [0.46, 0.045]].map(([r, y]) => new THREE.Vector2(r, y));
+    const edge = new THREE.LatheGeometry(prof, 64), ep = edge.attributes.position;
+    for (let i = 0; i < ep.count; i++) { // reeding: alternate lathe columns push the outer wall in and out
+      const x = ep.getX(i), z = ep.getZ(i), r = Math.hypot(x, z);
+      if (r > 0.6) { const f = 1 + (Math.round((Math.atan2(z, x) / (Math.PI * 2)) * 64) % 2 ? 0.018 : -0.018); ep.setX(i, x * f); ep.setZ(i, z * f); }
+    }
+    edge.computeVertexNormals();
+    const face = (sd) => {
+      const f = new THREE.CircleGeometry(0.47, 48, 0, Math.PI * 2), fp = f.attributes.position;
+      for (let i = 0; i < fp.count; i++) fp.setZ(i, 0.03 * (1 - (fp.getX(i) ** 2 + fp.getY(i) ** 2) / 0.47 ** 2)); // gentle dome
+      f.computeVertexNormals();
+      return f.rotateX(-sd * Math.PI / 2).translate(0, sd * 0.045, 0);
+    };
+    return mergeGeometries([edge, face(1), face(-1)], true).rotateX(Math.PI / 2); // groups 0/1/2 -> rim, face, face
+  }));
+  const rimMat = keep(new THREE.MeshStandardMaterial({ color: 0xffc21a, metalness: 1, roughness: 0.2, emissive: 0x6a4300, emissiveIntensity: 0.6, side: THREE.DoubleSide }));
+  const faceMat = keep(new THREE.MeshStandardMaterial({ map: tokenTex, bumpMap: tokenBump, bumpScale: 2.5, metalness: 0.85, roughness: 0.25, emissive: 0xffffff, emissiveMap: tokenTex, emissiveIntensity: 0.3 }));
   const nTok = tokenSpots.length + SCATTER_N;
   const tokenMesh = add(new THREE.InstancedMesh(tokenGeo, [rimMat, faceMat, faceMat], nTok));
   tokenMesh.frustumCulled = false; tokenMesh.castShadow = true;
@@ -241,7 +294,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
   }
 
   // ---------- per-kart state ----------
-  const shieldGeo = keep(new THREE.SphereGeometry(1.9, 32, 20));
+  const shieldGeo = keep(new THREE.SphereGeometry(1.9, 48, 32));
   const shieldMatBase = keep(new THREE.ShaderMaterial({
     uniforms: { uTime, uAlpha: { value: 1 } },
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -253,11 +306,19 @@ export function createItemSystem({ scene, track, karts, bus }) {
       uniform float uTime; uniform float uAlpha; varying vec3 vN; varying vec3 vView; varying vec3 vP;
       ${HUE_GLSL}
       void main(){
-        float fr = pow(max(1.0 - abs(dot(normalize(vN), normalize(vView))), 0.0), 2.0);
+        float ndv = abs(dot(normalize(vN), normalize(vView)));
+        float fr = pow(max(1.0 - ndv, 0.0), 2.0), fr2 = pow(max(1.0 - ndv, 0.0), 6.0);
         float film = sin(vP.y * 3.0 + uTime * 2.0) * 0.5 + sin(vP.x * 2.0 - uTime * 1.3) * 0.5;
-        vec3 col = hue(fr * 1.2 + film * 0.25 + uTime * 0.15) * (0.25 + 2.2 * fr);
-        float hex = smoothstep(0.92, 1.0, sin(vP.x * 6.0 + uTime) * sin(vP.y * 6.0) * sin(vP.z * 6.0 - uTime) + 0.9);
-        gl_FragColor = vec4(col + vec3(0.5, 0.9, 1.4) * hex * 0.4, (0.08 + 0.85 * fr) * uAlpha);
+        vec3 col = hue(fr * 1.2 + film * 0.25 + uTime * 0.15) * (0.25 + 2.2 * fr);   // soap-film layer
+        col += vec3(1.6, 2.2, 2.6) * fr2 * 1.4;                                     // crisp outer rim layer
+        // hex lattice in spherical coords, lit up by a scan band that climbs the bubble
+        vec3 d = normalize(vP);
+        vec2 h = vec2(atan(d.z, d.x) * 3.2, asin(clamp(d.y, -1.0, 1.0)) * 3.6);
+        h.x *= 1.1547; h.y += mod(floor(h.x), 2.0) * 0.5; h = abs(fract(h) - 0.5);
+        float cell = 1.0 - smoothstep(0.0, 0.07, abs(max(h.x * 1.5 + h.y, h.y * 2.0) - 1.0));
+        float band = exp(-pow(d.y - (fract(uTime * 0.45) * 2.6 - 1.3), 2.0) * 18.0);
+        col += vec3(0.5, 1.2, 2.2) * cell * (0.25 + 1.6 * band) * (0.3 + fr);
+        gl_FragColor = vec4(col, (0.07 + 0.8 * fr + 0.2 * cell * (0.3 + band)) * uAlpha);
       }`,
   }));
   const kstate = new Map();
@@ -287,15 +348,17 @@ export function createItemSystem({ scene, track, karts, bus }) {
   }
 
   // ---------- trails (additive ribbons) ----------
-  function trailMat(r, g, b) {
+  function trailMat(r, g, b, dash) { // dash: how many bright segments along the ribbon (the item's "texture")
     return keep(new THREE.ShaderMaterial({
-      uniforms: { uColor: { value: new THREE.Color(r, g, b) } },
+      uniforms: { uColor: { value: new THREE.Color(r, g, b) }, uDash: { value: dash } },
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
       vertexShader: /* glsl */`attribute vec2 aT; varying vec2 vT;
         void main(){ vT = aT; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-      fragmentShader: /* glsl */`uniform vec3 uColor; varying vec2 vT;
+      fragmentShader: /* glsl */`uniform vec3 uColor; uniform float uDash; varying vec2 vT;
         void main(){ float a = pow(max(1.0 - vT.x, 0.0), 1.6) * (1.0 - vT.y * vT.y);
-          gl_FragColor = vec4(mix(uColor, vec3(2.5), (1.0 - vT.x) * 0.35 * (1.0 - abs(vT.y))), a); }`,
+          float seg = 0.65 + 0.35 * smoothstep(0.3, 0.45, abs(fract(vT.x * uDash) - 0.5) * 2.0);  // broken into segments
+          float core = exp(-vT.y * vT.y * 26.0);                                               // white-hot centre line
+          gl_FragColor = vec4(mix(uColor * seg, vec3(2.6), (1.0 - vT.x) * (0.25 + 0.5 * core)), a * (0.55 + 0.45 * seg)); }`,
     }));
   }
   const trailIndex = [];
@@ -332,29 +395,75 @@ export function createItemSystem({ scene, track, karts, bus }) {
   }
 
   // ---------- projectile visuals ----------
-  const boltTrailMat = trailMat(0.4, 1.6, 3.0);
-  const seekTrailMat = trailMat(3.0, 0.4, 1.6);
-  const discGeo = keep(new THREE.CylinderGeometry(BOLT_R, BOLT_R * 0.85, 0.16, 32));
+  const boltTrailMat = trailMat(0.4, 1.6, 3.0, 9);   // Stack Trace: dashed like lines of a log
+  const seekTrailMat = trailMat(3.0, 0.4, 1.6, 16);  // Bug Report: a dotted crawl
+  // Stack Trace: a domed saw disc (hub, stacked frame grooves, lip) with six swept teeth
+  const discGeo = keep(isolated(4, () => {
+    const prof = [[0, -0.1], [0.5, -0.09], [0.66, -0.06], [BOLT_R, -0.02], [BOLT_R, 0.03], [0.62, 0.07], [0.52, 0.07], [0.5, 0.1], [0.42, 0.1], [0.4, 0.13],
+      [0.3, 0.13], [0.26, 0.17], [0.14, 0.22], [0, 0.24]].map(([r, y]) => new THREE.Vector2(r, y)).reverse();
+    const body = new THREE.LatheGeometry(prof, 40);
+    const tooth = new THREE.Shape().moveTo(0.58, -0.17).quadraticCurveTo(0.8, -0.12, 0.94, 0.02).lineTo(0.66, 0.18).closePath();
+    const teeth = Array.from({ length: 6 }, (_, k) => new THREE.ExtrudeGeometry(tooth, { depth: 0.07, bevelEnabled: true, bevelSize: 0.015, bevelThickness: 0.015, bevelSegments: 1, curveSegments: 4 })
+      .translate(0, 0, -0.035).rotateX(-Math.PI / 2).rotateY((k / 6) * Math.PI * 2)); // extrusions are already non-indexed
+    return mergeGeometries([body.toNonIndexed(), ...teeth].map((g) => { g.deleteAttribute('uv'); return g; }));
+  }));
   const discMat = keep(new THREE.ShaderMaterial({
-    uniforms: { uTime },
+    uniforms: { uTime }, side: THREE.DoubleSide,
     vertexShader: /* glsl */`varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
     fragmentShader: /* glsl */`uniform float uTime; varying vec3 vP;
       void main(){ float r = length(vP.xz) / ${BOLT_R.toFixed(2)}; float a = atan(vP.z, vP.x);
         float stripe = step(0.5, fract(a / 6.2832 * 5.0 + r * 0.6));
         vec3 col = mix(vec3(0.3, 1.6, 2.6), vec3(2.4, 2.8, 3.0), stripe * smoothstep(0.25, 0.4, r));
+        col *= 1.0 - 0.6 * (step(abs(r - 0.6), 0.03) + step(abs(r - 0.73), 0.03)) * step(0.0, vP.y); // stacked frame grooves
+        col = mix(col, vec3(0.15, 0.6, 1.4), step(0.0, -vP.y) * 0.5);                                // darker underside
+        col = mix(col, vec3(2.8, 3.0, 3.2), smoothstep(0.86, 1.05, r));                               // hot teeth and lip
         col = mix(col, vec3(3.0), (1.0 - smoothstep(0.0, 0.2, r))); gl_FragColor = vec4(col, 1.0); }`,
   }));
   const rimGeo = keep(new THREE.TorusGeometry(BOLT_R + 0.05, 0.07, 8, 40).rotateX(Math.PI / 2));
   const hotMat = keep(new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 3, 3.2) }));
-  const orbGeo = keep(new THREE.SphereGeometry(SEEKER_R, 24, 16));
+  // Bug Report: a glossy ladybird-style beetle (split wing cases with spots, head, glowing eyes, antennae, six legs), vertex coloured
+  const orbGeo = keep(isolated(4, () => {
+    const R = SEEKER_R, parts = [];
+    const col = (g, fn) => {
+      const pp = g.attributes.position, c = new Float32Array(pp.count * 3), t = new THREE.Color();
+      for (let i = 0; i < pp.count; i++) { fn(t, pp.getX(i), pp.getY(i), pp.getZ(i)); c.set([t.r, t.g, t.b], i * 3); }
+      g.setAttribute('color', new THREE.BufferAttribute(c, 3)); g.deleteAttribute('uv');
+      return g.index ? g.toNonIndexed() : g;
+    };
+    const spots = [[0.25, 0.3, 0.15], [-0.25, 0.3, 0.15], [0.3, 0.2, -0.3], [-0.3, 0.2, -0.3], [0.14, 0.38, -0.12], [-0.14, 0.38, -0.12]];
+    parts.push(col(new THREE.SphereGeometry(R, 28, 18).scale(0.9, 0.62, 1.08).translate(0, 0.06, -0.05), (c, x, y, z) => {
+      if (y < 0.02) { c.setRGB(0.12, 0.05, 0.12); return; }                                                 // dark belly
+      c.setRGB(2.4, 0.25, 0.95).multiplyScalar(0.65 + 0.35 * y / (R * 0.62));                              // glowing magenta shell
+      if (Math.abs(x) < 0.03 && z < 0.4) c.setRGB(0.1, 0.02, 0.08);                                         // wing-case seam
+      for (const [sx, sy, sz] of spots) if ((x - sx) ** 2 + (y - sy) ** 2 + (z - sz) ** 2 < 0.012) c.setRGB(0.08, 0.02, 0.1);
+    }));
+    parts.push(col(new THREE.SphereGeometry(0.3, 18, 12).scale(1, 0.78, 0.85).translate(0, 0.02, 0.62), (c) => c.setRGB(0.14, 0.06, 0.16)));
+    for (const sx of [-1, 1]) {
+      parts.push(col(new THREE.SphereGeometry(0.085, 12, 8).translate(sx * 0.15, 0.09, 0.82), (c) => c.setRGB(3.2, 3.0, 2.4)));      // eyes
+      const ant = new THREE.CylinderGeometry(0.018, 0.025, 0.5, 5).translate(0, 0.25, 0).rotateX(0.75).rotateZ(-sx * 0.45).translate(sx * 0.1, 0.15, 0.78);
+      parts.push(col(ant, (c) => c.setRGB(0.15, 0.06, 0.16)));
+      const tip = new THREE.Vector3(0, 0.5, 0).applyAxisAngle(new THREE.Vector3(1, 0, 0), 0.75).applyAxisAngle(new THREE.Vector3(0, 0, 1), -sx * 0.45);
+      parts.push(col(new THREE.SphereGeometry(0.055, 8, 6).translate(tip.x + sx * 0.1, tip.y + 0.15, tip.z + 0.78), (c) => c.setRGB(2.8, 0.5, 1.4))); // glowing antenna tips
+      for (let l = 0; l < 3; l++) { // legs: upper and lower segment, splayed out and down
+        const z = 0.3 - l * 0.32;
+        parts.push(col(new THREE.CylinderGeometry(0.03, 0.035, 0.34, 5).translate(0, 0.17, 0).rotateZ(-sx * 1.2).translate(sx * 0.42, -0.02, z), (c) => c.setRGB(0.15, 0.06, 0.16)));
+        parts.push(col(new THREE.CylinderGeometry(0.02, 0.03, 0.3, 5).translate(0, -0.15, 0).rotateZ(-sx * 0.35).translate(sx * 0.7, 0.12, z + (l - 1) * 0.06), (c) => c.setRGB(0.15, 0.06, 0.16)));
+      }
+    }
+    return mergeGeometries(parts);
+  }));
   const orbMat = keep(new THREE.ShaderMaterial({
-    uniforms: { uTime },
-    vertexShader: /* glsl */`varying vec3 vN; varying vec3 vView;
-      void main(){ vec4 wp = modelMatrix * vec4(position, 1.0); vN = normalize(mat3(modelMatrix) * normal);
+    uniforms: { uTime }, vertexColors: true,
+    vertexShader: /* glsl */`varying vec3 vN; varying vec3 vView; varying vec3 vC;
+      void main(){ vec4 wp = modelMatrix * vec4(position, 1.0); vN = normalize(mat3(modelMatrix) * normal); vC = color;
         vView = cameraPosition - wp.xyz; gl_Position = projectionMatrix * viewMatrix * wp; }`,
-    fragmentShader: /* glsl */`uniform float uTime; varying vec3 vN; varying vec3 vView;
-      void main(){ float f = abs(dot(normalize(vN), normalize(vView))); float pulse = 0.6 + 0.4 * sin(uTime * 14.0);
-        vec3 col = mix(vec3(2.6, 0.3, 1.2) * (0.8 + pulse), vec3(3.0, 2.6, 2.8), pow(f, 3.0)); gl_FragColor = vec4(col, 1.0); }`,
+    fragmentShader: /* glsl */`uniform float uTime; varying vec3 vN; varying vec3 vView; varying vec3 vC;
+      void main(){ vec3 n = normalize(vN), v = normalize(vView); float pulse = 0.6 + 0.4 * sin(uTime * 14.0);
+        float lit = 0.45 + 0.75 * max(dot(n, normalize(vec3(0.3, 1.0, 0.2))), 0.0);
+        float spec = pow(max(dot(reflect(-v, n), normalize(vec3(0.3, 1.0, 0.2))), 0.0), 36.0);   // lacquered shell
+        float rim = pow(1.0 - abs(dot(n, v)), 3.0);
+        vec3 col = vC * lit * (0.8 + 0.35 * pulse) + vec3(3.0, 2.6, 2.8) * spec + vec3(2.6, 0.3, 1.2) * rim * (0.6 + pulse);
+        gl_FragColor = vec4(col, 1.0); }`,
   }));
   const sparkGeo = keep(new THREE.OctahedronGeometry(0.13));
   const sparkMat = keep(new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 2.4, 0.6) }));
@@ -362,7 +471,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
   // pooled: Fork Bomb fires 3 at once, so no per-shot meshes/geometry
   const projectiles = []; // active ones
   function makeProjectile(type) {
-    const g = add(new THREE.Group()); g.visible = false;
+    const g = add(new THREE.Group()); g.visible = false; g.name = `proj-${type}`;
     const p = { type, owner: null, group: g, age: 0, hint: undefined, pos: new THREE.Vector3(), dir: new THREE.Vector3(), speed: 0, target: null, spin: null, sparks: [], active: false };
     p.hazard = { position: p.pos, radius: type === 'bolt' ? BOLT_R + 0.5 : SEEKER_R + 0.6 };
     if (type === 'bolt') {
@@ -387,7 +496,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
     let p = pool.find((x) => !x.active);
     if (!p) { p = pool.reduce((a, b) => (b.age > a.age ? b : a)); removeProjectile(projectiles.indexOf(p)); } // recycle the oldest
     const h = kart.heading + ang, fx = Math.sin(h), fz = Math.cos(h);
-    p.active = true; p.owner = kart; p.age = 0; p.hint = kart.trackIndex >= 0 ? kart.trackIndex : undefined;
+    p.active = true; p.owner = kart; p.age = 0; routeState(track, kart, p); // follows the route of its own lap
     p.pos.set(kart.position.x + fx * (kart.radius + 1.3), kart.position.y, kart.position.z + fz * (kart.radius + 1.3));
     p.dir.set(fx, 0, fz);
     p.speed = (type === 'bolt' ? 1.6 : 1.5) * kart.maxSpeed;
@@ -399,8 +508,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
   }
 
   function groundFollow(p, dt) {
-    const c = track.getClosest(p.pos, p.hint, _cGround);
-    p.hint = c.index;
+    const c = followRoute(track, p, p.pos, _cGround);
     const lim = track.wallLimit - p.radius - 0.2;
     if (Math.abs(c.lateral) > lim) {
       const side = Math.sign(c.lateral);
@@ -411,7 +519,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
       const push = (Math.abs(c.lateral) - lim) * side;
       p.pos.x -= c.right.x * push; p.pos.z -= c.right.z * push;
     }
-    p.pos.y = c.point.y + p.height;
+    p.pos.y = c.ground + p.height;
     return c;
   }
 
@@ -426,8 +534,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
       const p = projectiles[i];
       p.age += dt;
       if (p.type === 'seeker') {
-        const c = track.getClosest(p.pos, p.hint, _cSeek);
-        p.hint = c.index;
+        const c = followRoute(track, p, p.pos, _cSeek);
         const t = p.target;
         let rate = 3.5;
         if (t && t.position.distanceToSquared(p.pos) < 32 * 32) {
@@ -442,7 +549,8 @@ export function createItemSystem({ scene, track, karts, bus }) {
       p.group.position.copy(p.pos);
       if (p.type === 'bolt') { p.spin.rotation.y += dt * 28; p.spin.rotation.z = Math.sin(p.age * 9) * 0.08; }
       else {
-        p.spin.scale.setScalar(1 + 0.18 * Math.sin(p.age * 14));
+        p.spin.rotation.y = Math.atan2(p.dir.x, p.dir.z); // the beetle faces where it crawls
+        p.spin.scale.setScalar(1 + 0.08 * Math.sin(p.age * 14));
         for (let s = 0; s < 3; s++) {
           const a = p.age * 9 + s * 2.094;
           p.sparks[s].position.set(Math.cos(a) * 1.0, Math.sin(a * 1.3 + s) * 0.45, Math.sin(a) * 1.0);
@@ -467,7 +575,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
   }
 
   // ---------- goo slicks: instanced puddles + bubbles ----------
-  const puddleGeo = keep(new THREE.CircleGeometry(1, 48).rotateX(-Math.PI / 2));
+  const puddleGeo = keep(new THREE.RingGeometry(0, 1, 64, 6).rotateX(-Math.PI / 2)); // radial rings so the goo is a real dome
   const slickPhase = new THREE.InstancedBufferAttribute(new Float32Array(MAX_SLICKS), 1);
   puddleGeo.setAttribute('aPhase', slickPhase);
   const puddleMat = keep(new THREE.ShaderMaterial({
@@ -485,16 +593,21 @@ export function createItemSystem({ scene, track, karts, bus }) {
     fragmentShader: /* glsl */`
       uniform float uTime; varying vec2 vP; varying float vPh;
       void main(){
-        float r = length(vP);
-        vec3 col = mix(vec3(0.04, 0.45, 0.06), vec3(0.3, 1.25, 0.2), 1.0 - r);
+        float r = length(vP), ang = atan(vP.y, vP.x);
+        // Merge Conflict: "ours" (green) and "theirs" (amber) goo swirl into each other, split by a glowing ======= seam
+        float sw = sin(ang * 2.0 + r * 5.0 - uTime * 0.9 + vPh * 3.0);
+        vec3 ours = mix(vec3(0.04, 0.45, 0.06), vec3(0.3, 1.25, 0.2), 1.0 - r), theirs = mix(vec3(0.5, 0.22, 0.02), vec3(1.4, 0.85, 0.12), 1.0 - r);
+        vec3 col = mix(ours, theirs, smoothstep(-0.15, 0.15, sw) * 0.75);
+        col += vec3(1.2, 1.8, 0.6) * (1.0 - smoothstep(0.0, 0.12, abs(sw))) * step(r, 0.9);
         col *= 0.8 + 0.3 * (0.5 + 0.5 * sin(r * 14.0 - uTime * 3.0 + vPh * 5.0));
+        col *= mix(1.0, 0.55, smoothstep(0.82, 0.95, r) * (1.0 - smoothstep(0.95, 1.05, r)));  // dark meniscus before the bright lip
         float hl = (1.0 - smoothstep(0.0, 0.28, length(vP - vec2(-0.3, 0.28) - 0.06 * vec2(sin(uTime * 1.3 + vPh), cos(uTime * 1.1 + vPh)))));
         col += vec3(2.0, 2.4, 1.8) * hl + vec3(0.4, 1.6, 0.3) * smoothstep(0.78, 1.05, r);
         gl_FragColor = vec4(col, 1.0);
       }`,
   }));
   const puddles = add(new THREE.InstancedMesh(puddleGeo, puddleMat, MAX_SLICKS));
-  const bubbleGeo = keep(new THREE.SphereGeometry(1, 10, 8));
+  const bubbleGeo = keep(new THREE.SphereGeometry(1, 14, 10));
   const bubbleMat = keep(new THREE.MeshStandardMaterial({
     color: 0x7dff6a, emissive: new THREE.Color(0.2, 1.1, 0.25), roughness: 0.05, metalness: 0.1, transparent: true, opacity: 0.85,
   }));
@@ -512,7 +625,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
     if (!s) s = slicks.reduce((a, b) => (b.age > a.age ? b : a));
     s.active = true; s.owner = kart; s.age = 0;
     s.pos.set(kart.position.x - Math.sin(kart.heading) * 2.5, kart.position.y, kart.position.z - Math.cos(kart.heading) * 2.5);
-    s.pos.y = track.getClosest(s.pos, kart.trackIndex >= 0 ? kart.trackIndex : undefined).point.y;
+    s.pos.y = viewOf(kart).getClosest(s.pos, kart.trackIndex >= 0 ? kart.trackIndex : undefined).ground;
     for (let b = 0; b < BUBBLES; b++) {
       const a = Math.random() * 6.28, r = Math.random() * 0.75;
       s.offs[b * 3] = Math.cos(a) * r; s.offs[b * 3 + 1] = Math.sin(a) * r; s.offs[b * 3 + 2] = Math.random();
@@ -655,7 +768,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
   function launchBlocker(k) {
     const w = swarms.find((x) => !x.active) || swarms[0];
     w.active = true; w.owner = k; w.target = leaderFor(k); w.phase = 0; w.t = 0; w.pt = 0;
-    w.hint = k.trackIndex >= 0 ? k.trackIndex : undefined; w.speed = 2 * k.maxSpeed;
+    routeState(track, k, w); w.speed = 2 * k.maxSpeed;
     w.head.set(k.position.x, k.position.y + 1.5, k.position.z); w.dir.set(Math.sin(k.heading), 0, Math.cos(k.heading));
     for (const h of w.hist) h.copy(w.head);
     for (let i = 0; i < SWARM_N; i++) { w.seed[i] = Math.random() * 6.28; w.cur[i].copy(w.head); }
@@ -689,15 +802,14 @@ export function createItemSystem({ scene, track, karts, bus }) {
         const tg = w.target;
         if (!tg || w.t > 25) { w.phase = 2; w.pt = 0; w.center.copy(w.head); for (let i = 0; i < SWARM_N; i++) w.from[i].copy(w.cur[i]); }
         else {
-          const c = track.getClosest(w.head, w.hint, _cSwarm);
-          w.hint = c.index;
+          const c = followRoute(track, w, w.head, _cSwarm);
           _d.set(tg.position.x - w.head.x, 0, tg.position.z - w.head.z);
           const dist = _d.length();
           if (dist < 30) _d.multiplyScalar(1 / Math.max(dist, 1e-3));
           else _d.set(c.tangent.x - c.right.x * c.lateral * 0.15, 0, c.tangent.z - c.right.z * c.lateral * 0.15).normalize();
           w.dir.lerp(_d, Math.min(1, (dist < 30 ? 12 : 6) * dt)).setY(0).normalize();
           w.head.addScaledVector(w.dir, Math.min(w.speed * dt, Math.max(dist, 0.5)));
-          w.head.y += ((dist < 30 ? tg.position.y + 1.2 : c.point.y + 1.8) - w.head.y) * Math.min(1, 8 * dt);
+          w.head.y += ((dist < 30 ? tg.position.y + 1.2 : c.ground + 1.8) - w.head.y) * Math.min(1, 8 * dt);
           w.hi = (w.hi + 1) % SWARM_HIST; w.hist[w.hi].copy(w.head);
           for (let i = 0; i < SWARM_N; i++) { // tokens ride the head's path with a sine snake so it reads as a stream
             const h = w.hist[(w.hi - i * 2 + SWARM_HIST * 2) % SWARM_HIST], wob = Math.sin(time * 7 + i * 0.6 + w.seed[i]) * 1.3;
@@ -757,7 +869,7 @@ export function createItemSystem({ scene, track, karts, bus }) {
     const i = fakes.indexOf(f);
     f.active = true; f.popping = false; f.owner = kart; f.age = 0; f.t = 0; f.phase = Math.random() * 6.28;
     f.pos.set(kart.position.x - Math.sin(kart.heading) * 2.5, kart.position.y, kart.position.z - Math.cos(kart.heading) * 2.5);
-    f.pos.y = track.getClosest(f.pos, kart.trackIndex >= 0 ? kart.trackIndex : undefined).point.y;
+    f.pos.y = viewOf(kart).getClosest(f.pos, kart.trackIndex >= 0 ? kart.trackIndex : undefined).ground;
     fakeAttr.setX(i, f.phase); fakeCoreAttr.setX(i, f.phase); fakeCoreAttr.needsUpdate = true;
   }
   function updateFakes(dt) {
@@ -795,7 +907,8 @@ export function createItemSystem({ scene, track, karts, bus }) {
   }
 
   // ---------- Firewall: a short glowing wall across one lane ----------
-  const wallGeo = keep(new THREE.PlaneGeometry(WALL_W, WALL_H).translate(0, WALL_H / 2, 0));
+  const WALL_VIS = WALL_H + 1.3; // brick courses up to WALL_H, flames lick above it
+  const wallGeo = keep(new THREE.PlaneGeometry(WALL_W, WALL_VIS).translate(0, WALL_VIS / 2, 0));
   const wallFade = new THREE.InstancedBufferAttribute(new Float32Array(MAX_WALLS), 1);
   wallFade.setUsage(THREE.DynamicDrawUsage);
   wallGeo.setAttribute('aFade', wallFade);
@@ -805,12 +918,28 @@ export function createItemSystem({ scene, track, karts, bus }) {
     vertexShader: /* glsl */`attribute float aFade; varying vec2 vUv; varying float vF;
       void main(){ vUv = uv; vF = aFade; gl_Position = projectionMatrix * viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0); }`,
     fragmentShader: /* glsl */`uniform float uTime; varying vec2 vUv; varying float vF;
+      float fh(vec2 p) { return fract(sin(dot(p, vec2(41.3, 289.1))) * 43758.5); }
+      float fn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(fh(i), fh(i + vec2(1, 0)), f.x), mix(fh(i + vec2(0, 1)), fh(i + vec2(1, 1)), f.x), f.y); }
       void main(){
-        vec2 g = vec2(vUv.x * 14.0, vUv.y * 5.0 - uTime * 0.8);
-        float grid = max(smoothstep(0.86, 1.0, abs(fract(g.x) - 0.5) * 2.0), smoothstep(0.8, 1.0, abs(fract(g.y) - 0.5) * 2.0));
-        float scan = 0.5 + 0.5 * sin(vUv.y * 80.0 - uTime * 12.0);
-        float edge = smoothstep(0.88, 1.0, max(abs(vUv.x - 0.5) * 2.0, vUv.y));
-        vec3 col = vec3(2.6, 0.7, 0.15) * (0.3 * (1.0 - vUv.y) + 0.15 * scan + 0.9 * grid + 1.3 * edge);
+        float y = vUv.y * ${(WALL_H + 1.3).toFixed(2)}, top = ${WALL_H.toFixed(2)};
+        vec2 b = vec2(vUv.x * 9.0, y / 0.4);                      // brick courses, every other row offset by half a brick
+        b.x += mod(floor(b.y), 2.0) * 0.5;
+        vec2 bf = abs(fract(b) - 0.5) * 2.0;
+        float mortar = max(smoothstep(0.86, 0.97, bf.x), smoothstep(0.78, 0.94, bf.y));
+        float heat = fn(floor(b) * 1.7 + uTime * 0.6) * 0.6 + fn(b * 3.0 - vec2(0.0, uTime * 2.0)) * 0.4;
+        vec3 brick = mix(vec3(0.5, 0.08, 0.03), vec3(1.4, 0.35, 0.06), heat) * (0.75 + 0.25 * (1.0 - bf.y));
+        vec3 col = mix(brick, vec3(3.0, 1.3, 0.25), mortar);       // white-hot mortar
+        float scan = 0.5 + 0.5 * sin(y * 30.0 - uTime * 12.0);
+        col += vec3(0.6, 0.15, 0.02) * scan * 0.3;
+        col += vec3(2.8, 1.0, 0.2) * smoothstep(0.93, 1.0, abs(vUv.x - 0.5) * 2.0);   // glowing end posts
+        col *= step(y, top);
+        // flames: a noise-licked front above the top course, white-yellow at the base, red at the tips
+        float fy = (y - top) / 1.3;
+        float lick = fn(vec2(vUv.x * 14.0, fy * 2.0 - uTime * 3.5)) * 0.6 + fn(vec2(vUv.x * 31.0, fy * 4.0 - uTime * 6.0)) * 0.4;
+        float flame = smoothstep(0.0, 0.25, lick - fy * 0.95) * step(top - 0.05, y);
+        col += mix(vec3(3.2, 2.2, 0.6), vec3(2.2, 0.35, 0.05), clamp(fy * 1.6, 0.0, 1.0)) * flame;
+        col += vec3(3.0, 1.6, 0.4) * (1.0 - smoothstep(0.0, 0.08, abs(y - top)));   // burning top edge
         gl_FragColor = vec4(col, vF);
       }`,
   }));
@@ -820,16 +949,16 @@ export function createItemSystem({ scene, track, karts, bus }) {
   const walls = Array.from({ length: MAX_WALLS }, (_, i) => {
     wallMesh.setMatrixAt(i, ZERO_M);
     return { active: false, owner: null, age: 0, pos: new THREE.Vector3(), right: new THREE.Vector3(), tan: new THREE.Vector3(), quat: new THREE.Quaternion(),
-      hz: [-1, 0, 1].map(() => ({ position: new THREE.Vector3(), radius: 2.0 })) };
+      hz: [-1, 0, 1].map(() => ({ position: new THREE.Vector3(), radius: 2.0 })), touching: new Set() };
   });
   function dropWall(kart) {
     const w = walls.find((x) => !x.active) || walls.reduce((a, b) => (b.age > a.age ? b : a));
     _p.set(kart.position.x - Math.sin(kart.heading) * 3, kart.position.y, kart.position.z - Math.cos(kart.heading) * 3);
-    const c = track.getClosest(_p, kart.trackIndex >= 0 ? kart.trackIndex : undefined), W = track.wallLimit, half = WALL_W / 2;
+    const c = viewOf(kart).getClosest(_p, kart.trackIndex >= 0 ? kart.trackIndex : undefined), W = track.wallLimit, half = WALL_W / 2;
     let L = Math.max(-W + half, Math.min(W - half, c.lateral));
     const need = 8 + half - W; // keep a gap of at least 8 on one side: |L| >= need
     if (Math.abs(L) < need) L = (L < 0 ? -1 : 1) * Math.min(need, W - half);
-    w.active = true; w.owner = kart; w.age = 0;
+    w.active = true; w.owner = kart; w.age = 0; w.touching.clear();
     w.right.set(c.right.x, 0, c.right.z).normalize();
     w.tan.crossVectors(w.right, UP);
     w.quat.setFromRotationMatrix(_m.makeBasis(w.right, UP, w.tan));
@@ -845,13 +974,13 @@ export function createItemSystem({ scene, track, karts, bus }) {
         if (k === w.owner && w.age < 1) continue;
         const rx = k.position.x - w.pos.x, rz = k.position.z - w.pos.z;
         const u = rx * w.right.x + rz * w.right.z, v = rx * w.tan.x + rz * w.tan.z, reach = k.radius + 0.35;
-        if (Math.abs(u) > WALL_W / 2 + k.radius * 0.6 || Math.abs(v) > reach || Math.abs(k.position.y - w.pos.y) > 3) continue;
+        if (Math.abs(u) > WALL_W / 2 + k.radius * 0.6 || Math.abs(v) > reach || Math.abs(k.position.y - w.pos.y) > 3) { w.touching.delete(k); continue; }
         const vn = k.velocity.x * w.tan.x + k.velocity.z * w.tan.z;
         const side = v !== 0 ? Math.sign(v) : (vn > 0 ? -1 : 1);
         k.position.x += w.tan.x * (side * reach - v); k.position.z += w.tan.z * (side * reach - v);
         if (vn * side < 0) { k.velocity.x -= w.tan.x * vn * 1.3; k.velocity.z -= w.tan.z * vn * 1.3; } // bounce off, not through
         k.velocity.multiplyScalar(0.4);
-        bus.emit('wall-hit', { kart: k, strength: 0.9 });
+        if (!w.touching.has(k)) { w.touching.add(k); bus.emit('wall-hit', { kart: k, strength: 0.9 }); } // once per contact, not every pinned frame
       }
       const grow = Math.min(1, w.age / 0.25);
       wallFade.setX(i, grow * (WALL_LIFE - w.age < 1.5 ? 0.55 + 0.45 * Math.sin(w.age * 30) : 1));

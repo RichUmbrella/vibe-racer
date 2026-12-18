@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- Visual check for src/world/courses/context/world.js with a mock ctx. Serve the repo root, open
+     tools/test/context_world_page.html?stage=0|1|2[&view=tower|wall] (sets window.__forceStage). -->
+<html><head><meta charset="utf-8"><style>html,body{margin:0;background:#000;overflow:hidden}</style>
+<script type="importmap">{ "imports": { "three": "../../node_modules/three/build/three.module.js", "three/addons/": "../../node_modules/three/examples/jsm/" } }</script>
+</head><body><script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { createContextWorld } from '../../src/world/courses/context/world.js';
+const q = new URLSearchParams(location.search);
+window.__forceStage = Number(q.get('stage') ?? 0);
+const renderer = new THREE.WebGLRenderer();
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.toneMapping = THREE.NeutralToneMapping; renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 4000);
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(innerWidth, innerHeight, { type: THREE.HalfFloatType, samples: 4 }));
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.22, 0.45, 1.0));
+composer.addPass(new OutputPass());
+// mock course: a road ring spiralling round a tower, a summary chord, a waterfall drop
+const ring = (n, r, y0, y1) => Array.from({ length: n }, (_, i) => { const t = (i / n) * Math.PI * 2; return { pos: new THREE.Vector3(r * Math.sin(t), y0 + (y1 - y0) * (i / n), r * Math.cos(t)) }; });
+const segments = { start: { root: new THREE.Group(), samples: ring(400, 140, 0, 60), length: 900, role: 'shared' } };
+const ctx = { graph: {}, segments, tower: { center: new THREE.Vector3(0, -20, 0), radius: 38, height: 200 },
+  waterfall: { top: new THREE.Vector3(200, 90, -60), bottom: new THREE.Vector3(215, 0, -40), width: 26 },
+  halfpipe: {}, bridge: { pads: [] }, hazardLanes: [], bounds: new THREE.Box3(new THREE.Vector3(-200, -20, -200), new THREE.Vector3(240, 180, 200)) };
+const road = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(segments.start.samples.map((s) => s.pos), true), 300, 6, 8, true), new THREE.MeshStandardMaterial({ color: 0x5a6cff, roughness: 0.4, emissive: 0x101040 }));
+road.scale.y = 1; road.receiveShadow = true;
+const towerMesh = new THREE.Mesh(new THREE.CylinderGeometry(38, 38, 200, 48), new THREE.MeshStandardMaterial({ color: 0x1a1650, roughness: 0.3, metalness: 0.4 }));
+towerMesh.position.y = 80;
+const kart = new THREE.Mesh(new THREE.BoxGeometry(3, 1.6, 4.5), new THREE.MeshStandardMaterial({ color: 0xff4040, roughness: 0.35, metalness: 0.2 }));
+kart.castShadow = true;
+scene.add(road, towerMesh, kart);
+const world = createContextWorld(scene, renderer, ctx);
+const views = { tower: [[150, 40, 120], [0, 70, 0]], wall: [[-120, 50, 140], [300, 60, -200]], fall: [[150, 30, 40], [210, 40, -50]], sky: [[60, 120, 160], [20, 250, 0]], close: [[75, 30, 40], [0, 40, 0]] };
+const [cp, look] = views[q.get('view') ?? 'tower'];
+camera.position.set(...cp); camera.lookAt(...look);
+kart.position.set(cp[0] - 10, cp[1] - 6, cp[2] - 16);
+let t = 10, frames = 0;
+function frame() {
+  t += 1 / 60;
+  for (let i = 0; i < 4; i++) world.update(1 / 60, t, kart.position, null); // let strikes and the meter settle quickly
+  composer.render();
+  if (++frames === 90) document.title = 'ready ' + renderer.info.render.calls;
+  requestAnimationFrame(frame);
+}
+frame();
+</script></body></html>

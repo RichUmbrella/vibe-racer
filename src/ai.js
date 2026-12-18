@@ -10,9 +10,8 @@ const CURVE_HOLD = 1 / 320; // |curvature| that keeps a curve going
 const BACKWARDS = (100 * Math.PI) / 180;
 
 export function createAI(kart, track, { skill = 0.85 } = {}) {
-  const samples = track.samples;
-  const N = samples.length;
-  const spacing = track.length / N;
+  // the route variant of the kart's lap (route-graph courses switch it at the line; single-route: always the track)
+  let view = track, samples = track.samples, N = samples.length, spacing = track.length / N;
   const half = track.width / 2;
   const at = (i) => samples[((i % N) + N) % N];
 
@@ -46,7 +45,9 @@ export function createAI(kart, track, { skill = 0.85 } = {}) {
 
   function update(dt, ctx) {
     const input = kart.input;
-    const g = track.getClosest(kart.position, kart.trackIndex >= 0 ? kart.trackIndex : undefined, _g);
+    const tv = track.route ? track.route(kart) : track;
+    if (tv !== view) { view = tv; samples = tv.samples; N = samples.length; spacing = tv.length / N; }
+    const g = view.getClosest(kart.position, kart.trackIndex >= 0 ? kart.trackIndex : undefined, _g);
     const speed = kart.speed;
     const v = Math.max(0, speed);
     const h = kart.heading;
@@ -144,6 +145,7 @@ export function createAI(kart, track, { skill = 0.85 } = {}) {
     blocked.length = 0;
     for (const hz of hazards) {
       if (Math.abs(hz.position.y - kart.position.y) > 4) continue; // another floor
+      if (hz.segment != null && view.segments && !view.segments.has(hz.segment)) continue; // on a route this lap skips
       const dx = hz.position.x - kart.position.x, dz = hz.position.z - kart.position.z;
       const a = dx * fx + dz * fz;
       if (a <= 0 || a > lookahead + 12) continue;

@@ -540,20 +540,33 @@ export function createHUD(root, input) {
     R.quip.className = 'quip'; R.caption.className = 'caption'; R.ticker.className = 'ticker'; R.tokens.className = 'tokens';
   }
 
-  function buildMinimap(track) {
+  // Route-graph courses: draws the variant `route` (the player's lap) and the other variants faded underneath.
+  function buildMinimap(track, route = 0) {
     const cv = R.minimap;
     const dpr = Math.min(devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
     cv.width = w; cv.height = h;
-    const samples = track?.samples || [];
+    const views = track?.routes ?? [track];
+    const samples = views[route]?.samples || track?.samples || [];
     let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (const s of samples) { minX = Math.min(minX, s.pos.x); maxX = Math.max(maxX, s.pos.x); minZ = Math.min(minZ, s.pos.z); maxZ = Math.max(maxZ, s.pos.z); }
+    for (const v of views) for (const s of v?.samples || []) { minX = Math.min(minX, s.pos.x); maxX = Math.max(maxX, s.pos.x); minZ = Math.min(minZ, s.pos.z); maxZ = Math.max(maxZ, s.pos.z); }
     const pad = Math.min(12 * dpr, w * 0.105);
     const sc = samples.length ? Math.min((w - pad * 2) / Math.max(1, maxX - minX), (h - pad * 2) / Math.max(1, maxZ - minZ)) : 1;
     const ox = (w - (maxX - minX) * sc) / 2, oz = (h - (maxZ - minZ) * sc) / 2;
     const map = (x, z) => [ox + (x - minX) * sc, oz + (z - minZ) * sc];
     const img = document.createElement('canvas'); img.width = w; img.height = h;
     const g = img.getContext('2d');
+    if (g && views.length > 1) { // other routes, faded
+      g.save(); g.globalAlpha = 0.28; g.lineJoin = g.lineCap = 'round';
+      for (const v of views) {
+        if (v.samples === samples) continue;
+        const p = new Path2D();
+        v.samples.forEach((s, i) => { const [x, y] = map(s.pos.x, s.pos.z); i ? p.lineTo(x, y) : p.moveTo(x, y); });
+        p.closePath();
+        g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = Math.max(4 * dpr, 15 * sc) + 2 * dpr; g.stroke(p);
+      }
+      g.restore();
+    }
     if (g && samples.length > 1) {
       const path = new Path2D();
       samples.forEach((s, i) => { const [x, y] = map(s.pos.x, s.pos.z); i ? path.lineTo(x, y) : path.moveTo(x, y); });
@@ -582,7 +595,7 @@ export function createHUD(root, input) {
         g.fillRect(cx - cell / 2, cy - cell / 2, cell, cell);
       }
     }
-    mm = { track, w, h, img, map, dpr, icons: new Map() };
+    mm = { track, route, w, h, img, map, dpr, icons: new Map() };
   }
   const setScale = () => { root.style.setProperty('--u', Math.max(0.7, Math.min(1.4, Math.min(innerWidth, innerHeight * 1.6) / 1280)).toFixed(3)); mm.track = null; };
   setScale();
@@ -590,7 +603,8 @@ export function createHUD(root, input) {
 
   function drawMinimap(track, karts, player) {
     if (!track?.samples?.length) return;
-    if (mm.track !== track || mm.w !== Math.round(R.minimap.clientWidth * mm.dpr)) buildMinimap(track);
+    const route = player?.route | 0;
+    if (mm.track !== track || mm.route !== route || mm.w !== Math.round(R.minimap.clientWidth * mm.dpr)) buildMinimap(track, route);
     const g = R.minimap.getContext('2d'); if (!g) return;
     g.clearRect(0, 0, mm.w, mm.h);
     g.drawImage(mm.img, 0, 0);
@@ -840,7 +854,7 @@ export function createHUD(root, input) {
       // wrong way: velocity against the track tangent for > 1 s
       let wrong = false;
       const idx = player.trackIndex;
-      const smp = Number.isInteger(idx) && idx >= 0 ? track?.samples?.[idx] : null;
+      const smp = Number.isInteger(idx) && idx >= 0 ? (track?.route ? track.route(player) : track)?.samples?.[idx] : null;
       if (state === 'racing' && !player.finished && smp && player.velocity) {
         const along = player.velocity.x * smp.tangent.x + player.velocity.z * smp.tangent.z;
         wrongTime = along < -2 ? wrongTime + dt : 0;

@@ -28,7 +28,9 @@ export function createAudio(bus) {
   let engPitch = 0, engCut = 0;
   // course ambience (Cloud Nine Datacenter): `course` = live levels { steam, swarm, stage } from its breakdown, or null
   let course = null, dc = null, courseStage = 0, chatterT = 0;
-  bus.on('course-audio', (e) => { course = e?.id === 'datacenter' ? e.levels : null; courseStage = 0; });
+  // The Context Window: `cw` = live levels { stage, chaos, glitch, typing } from its forgetting module, or null
+  let cw = null, cwPad = null, blipT = 0, typeT = 0;
+  bus.on('course-audio', (e) => { course = e?.id === 'datacenter' ? e.levels : null; cw = e?.id === 'context' ? e.levels : null; courseStage = 0; });
 
   const ready = () => ctx && ctx.state === 'running';
 
@@ -86,6 +88,17 @@ export function createAudio(bus) {
     const strain = gain(0), stlp = ctx.createBiquadFilter(); stlp.type = 'lowpass'; stlp.frequency.value = 200; stlp.Q.value = 6;
     const sa = osc('sawtooth', 55), sb = osc('sawtooth', 55.4); sa.connect(stlp); sb.connect(stlp); stlp.connect(strain).connect(sfxBus);
     dc = { hum, hlp, hiss, siren, lfo, strain, stlp, sa, sb };
+
+    // context: a calm pad (D minor 9 triangles) -> lowpass, split into a clean path and a staircase waveshaper
+    // ("bitcrush" amplitude stepping) that crossfade with chaos; detune and pitch steps grow with the stage
+    const pad = gain(0), plp = ctx.createBiquadFilter(); plp.type = 'lowpass'; plp.frequency.value = 1400; plp.Q.value = 0.7;
+    const clean = gain(1), crushed = gain(0), crush = ctx.createWaveShaper(), curve = new Float32Array(1024);
+    for (let i = 0; i < curve.length; i++) { const x = (i / (curve.length - 1)) * 2 - 1; curve[i] = Math.round(x * 4) / 4; }
+    crush.curve = curve;
+    plp.connect(clean).connect(pad); plp.connect(crush).connect(crushed).connect(pad); pad.connect(sfxBus);
+    const voices = [50, 57, 60, 64, 65].map((m, i) => { const o = osc(i % 2 ? 'sine' : 'triangle', mtof(m)); o.connect(gain(0.16)).connect(plp); return o; });
+    const wob = osc('sine', 0.13), wobD = gain(3); wob.connect(wobD); for (const o of voices) wobD.connect(o.detune);
+    cwPad = { pad, plp, clean, crushed, voices, wobD };
     return true;
   }
   function osc(type, freq) { const o = ctx.createOscillator(); o.type = type; o.frequency.value = freq; o.start(); return o; }
@@ -285,7 +298,7 @@ export function createAudio(bus) {
     if (v > 0.03) crash(v);
   });
   on('hazard-hit', (e) => {
-    if (!course || !e.kart?.isPlayer) return;
+    if (!(course || cw) || !e.kart?.isPlayer) return;
     const t = T(); // crunch: low thud, gritty noise, a few metal clicks
     tone(t, 110, 0.25, { type: 'sine', vol: 0.5, slideTo: 45 });
     noise(t, 0.3, { type: 'lowpass', freq: 2200, sweepTo: 300, vol: 0.5 });
@@ -314,6 +327,58 @@ export function createAudio(bus) {
     tone(t, 70, 0.9, { type: 'sine', vol: 0.5 * c, slideTo: 28 });
     noise(t, 1.2, { type: 'lowpass', freq: 1800, sweepTo: 120, vol: 0.45 * c, attack: 0.01 });
     for (let i = 0; i < 6; i++) noise(t + 0.05 + Math.random() * 0.6, 0.06, { type: 'bandpass', freq: 1500 + Math.random() * 4000, q: 3, vol: 0.15 * c }); // debris
+  }
+  // context one-shots: assemble chime + whoosh, crumble rumble, compaction whoosh + impact
+  on('context-fx', (e) => {
+    if (!cw) return;
+    const p = lastPlayer?.position, q = e.position;
+    const v = p && q ? 0.35 + 0.65 * clamp01(1 - Math.hypot(q.x - p.x, q.y - p.y, q.z - p.z) / 160) : 0.6;
+    const t = T();
+    if (e.kind === 'assemble') {
+      whoosh(0.5 * v, 0.9);
+      [74, 79, 81, 86].forEach((m, i) => tone(t + 0.9 + i * 0.07, mtof(m), 0.5, { type: 'triangle', vol: 0.13 * v }));
+      tone(t + 2.6, mtof(91), 0.25, { type: 'square', vol: 0.06 * v, cutoff: 3000 }); // click into place
+    } else if (e.kind === 'crumble') {
+      noise(t, 2.6, { type: 'lowpass', freq: 900, sweepTo: 70, vol: 0.45 * v, attack: 0.2 });
+      tone(t, 55, 2.2, { type: 'sawtooth', vol: 0.12 * v, slideTo: 30, cutoff: 300, attack: 0.15 });
+      for (let i = 0; i < 8; i++) noise(t + 0.2 + Math.random() * 2, 0.05, { type: 'bandpass', freq: 600 + Math.random() * 2500, q: 3, vol: 0.12 * v });
+    } else if (e.kind === 'compact') {
+      noise(t, 1.1, { freq: 200, sweepTo: 6000, q: 1.2, vol: 0.5, attack: 0.6 }); // rising suck-in
+      tone(t, 90, 1.1, { type: 'sawtooth', vol: 0.15, slideTo: 900, cutoff: 2500, attack: 0.5 });
+      const t2 = t + 1.1;
+      tone(t2, 80, 1.4, { type: 'sine', vol: 0.7, slideTo: 25 });
+      noise(t2, 1.8, { type: 'lowpass', freq: 3000, sweepTo: 100, vol: 0.6, attack: 0.005 });
+      [62, 65, 69, 74].forEach((m, i) => tone(t2 + i * 0.03, mtof(m), 1.2, { type: 'square', vol: 0.05, cutoff: 1800 }));
+    }
+  });
+  function updateContext(live) {
+    if (!cwPad) return;
+    const on = live && cw, c = on ? clamp01(cw.chaos || 0) : 0, stg = on ? cw.stage | 0 : 0;
+    ramp(cwPad.pad.gain, on ? 0.07 : 0, 0.6);
+    ramp(cwPad.plp.frequency, 1400 - 500 * c, 0.5);
+    ramp(cwPad.clean.gain, 1 - 0.8 * smooth(0.2, 0.9, c), 0.4);
+    ramp(cwPad.crushed.gain, 0.9 * smooth(0.2, 0.9, c), 0.4);
+    ramp(cwPad.wobD.gain, 3 + 30 * c, 0.5); // slow detune drift widens
+    if (on && stg >= 1 && Math.random() < (0.4 + c) / 30) { // stepped pitch jumps (sample-and-hold), wider on lap 3
+      const spread = stg >= 2 ? 60 : 20;
+      for (const o of cwPad.voices) o.detune.setValueAtTime(Math.round((Math.random() - 0.5) * spread / 10) * 10, ctx.currentTime);
+    }
+    const g = on ? clamp01(cw.glitch || 0) : 0;
+    blipT -= 1 / 30;
+    if (g > 0.05 && blipT <= 0) { // glitch blips near corrupted road
+      blipT = (0.05 + Math.random() * 0.25) / g;
+      const t = T(), f = 300 + Math.random() * 2400;
+      tone(t, f, 0.05, { type: 'square', vol: 0.05 * g, slideTo: f * (Math.random() < 0.5 ? 2 : 0.4), cutoff: 5000 });
+      if (Math.random() < 0.3) noise(t + 0.04, 0.03, { type: 'highpass', freq: 5000, vol: 0.08 * g });
+    }
+    const ty = on ? clamp01(cw.typing || 0) : 0;
+    typeT -= 1 / 30;
+    if (ty > 0.05 && typeT <= 0) { // soft typing clicks near the bridge
+      typeT = 0.06 + Math.random() * 0.14;
+      const t = T();
+      noise(t, 0.012, { type: 'bandpass', freq: 3000 + Math.random() * 2000, q: 3, vol: 0.07 * ty });
+      if (Math.random() < 0.15) noise(t + 0.05, 0.02, { type: 'bandpass', freq: 1500, q: 2, vol: 0.06 * ty }); // space bar
+    }
   }
   function updateCourse(live) {
     const on = live && course;
@@ -385,6 +450,7 @@ export function createAudio(bus) {
       engTimer = 1 / 30;
       const live = player && !isPaused && state !== 'menu';
       updateCourse(live);
+      updateContext(live);
       if (!live) {
         ramp(engine.gain.gain, 0, 0.08); ramp(screech.g.gain, 0, 0.05);
         for (const r of rivals) ramp(r.g.gain, 0, 0.1);
