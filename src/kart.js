@@ -702,7 +702,8 @@ export class Kart {
       vF *= Math.exp(-1.8 * h);
     } else if (thr > 0.01) {
       if (vF < 0) vF = Math.min(0, vF + BRAKE * thr * h);
-      else {
+      // no else: accelerate in the same step braking reaches 0, or an uphill slope pins a stopped kart at 0
+      if (vF >= 0) {
         const target = top * thr;
         if (vF < target) vF = Math.min(target, vF + accel * thr * Math.max(0.04, 1 - (vF / target) ** 2) * h);
       }
