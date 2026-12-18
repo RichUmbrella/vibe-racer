@@ -8,3 +8,4 @@ PLAN-*.md
 CONTRACT.md
 *.before-move
 .claude/
+.perf/

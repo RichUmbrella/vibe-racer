@@ -188,6 +188,8 @@ export function createSetPieces(scene, renderer, geo, padMat) {
   const across = (a, b, n) => Array.from({ length: n + 1 }, (_, i) => { const l = a + ((b - a) * i) / n; return [l, 0, (l - a) / (b - a)]; });
   const railL = [[[-WI, 1.1, 0], [-WI, -0.4, 1]], [[-WO, 1.12, 0], [-WI, 1.1, 1]], [[-WO, -1.4, 0], [-WO, 1.12, 1]]];
   const under = [[[WO, -1.4, 0], [-WO, -1.4, 1]]];
+  // the halfpipe's underside follows its curve: two edge points would span the raised walls as a flat lid karts drive through
+  const underCode = [across(WO, -WO, 16).map(([l, , u]) => [l, -1.4, u])];
   const underMat = new THREE.MeshStandardMaterial({ color: 0x161a40, emissive: 0x3a3a9a, emissiveIntensity: 0.4, roughness: 0.7, side: THREE.DoubleSide });
   const segments = {};
   const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), one = new THREE.Vector3(1, 1, 1), p = new THREE.Vector3();
@@ -216,7 +218,7 @@ export function createSetPieces(scene, renderer, geo, padMat) {
       const rails = [ribbon(g, a, c, railL, RAIL_TILE), ribbon(g, a, c, railL.map(mirror), -RAIL_TILE)];
       root.add(new THREE.Mesh(mergeGeometries(rails), railMat));
       rails.forEach((x) => x.dispose());
-      root.add(new THREE.Mesh(ribbon(g, a, c, under, 8), underMat));
+      root.add(new THREE.Mesh(ribbon(g, a, c, code ? underCode : under, 8), underMat));
     }
     // boost pads of this segment (from the first variant that drives it; same spot on every variant)
     const sp = CONTEXT.routes.segments[name].boostPads ?? [];

@@ -5,6 +5,7 @@ Walks the ES-module graph from src/main.js (three.js and its addons included), e
 source, and at load time turns each into a blob: URL wired up through an import map. style.css is inlined.
 
     python3 tools/build_single.py            -> dist/VibeRacer.html  (double-click to play)
+    python3 tools/build_single.py --plain    -> dist/VibeRacer-full.html  (uncompressed models)
 """
 import base64
 import json
@@ -65,7 +66,8 @@ def build():
     html = re.sub(r'<script type="importmap">.*?</script>\s*', '', html, flags=re.S)
     payload = json.dumps(sources).replace('</', '<\\/')  # never close the <script> early
     b64 = lambda p: base64.b64encode(p.read_bytes()).decode('ascii')
-    web = sorted((ROOT / 'models' / 'web').glob('*.glb'))  # Draco exports from the Blender studio
+    plain = '--plain' in sys.argv  # uncompressed models/*.glb instead of the Draco set: bigger file, for local play
+    web = sorted((ROOT / 'models' / ('' if plain else 'web')).glob('*.glb'))  # exports from the Blender studio
     if not web:
         sys.exit('models/web/*.glb missing: export the models from the Blender studio first')
     models = json.dumps({p.stem: b64(p) for p in web})
@@ -93,9 +95,10 @@ globalThis.__vrDraco = {draco};
     if entry_tag not in html:
         sys.exit('index.html no longer has the expected entry <script>; update build_single.py')
     html = html.replace(entry_tag, loader)
-    OUT.parent.mkdir(exist_ok=True)
-    OUT.write_text(html, encoding='utf-8')
-    print(f'{OUT.relative_to(ROOT)}: {len(sources)} modules, {OUT.stat().st_size / 1e6:.2f} MB')
+    out = OUT.with_name('VibeRacer-full.html') if plain else OUT
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(html, encoding='utf-8')
+    print(f'{out.relative_to(ROOT)}: {len(sources)} modules, {out.stat().st_size / 1e6:.2f} MB')
 
 
 if __name__ == '__main__':
